@@ -1,0 +1,18 @@
+Rspamd IMAP Gateway
+Independent fork of https://github.com/marcelverdult/imap-spamfilter
+Based on commit 74e5955cb6e4c5ede8279baca88bddc5e2c02f65 (2026-06-14).
+
+Original software copyright (c) 2026 Marcel Verdult.
+The original MIT terms and disclaimer are preserved in LICENSES/MIT.txt.
+Those permissions continue to apply to the code received under MIT.
+
+The fork as a whole and new project contributions are distributed under
+the GNU Affero General Public License, version 3 only (AGPL-3.0-only).
+See LICENSE for the complete text. Independent third-party software
+retains its own licenses.
+
+Changes on 2026-12-28 include a new project identity, licensing and
+development documentation, a test suite for inherited IMAP behavior,
+a revised sample configuration and removal of automatic image publishing.
+The inherited Compose example is kept for reference. The application
+runtime is unchanged in this starting revision.

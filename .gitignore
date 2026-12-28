@@ -26,3 +26,20 @@ __pycache__/
 .idea/
 .vscode/
 .DS_Store
+
+# Local mail fixtures and machine-specific state
+*.eml
+*.mbox
+*.sqlite*
+*.db
+*.db-wal
+*.db-shm
+*.log
+*.pem
+*.key
+.env.*
+!.env.example
+accounts.*.yml
+secrets/
+local/
+*.bundle

@@ -1,0 +1,37 @@
+# Architecture and decisions
+
+## System boundary
+
+The provider accepts SMTP and stores the original message. Mail clients and this gateway share the IMAP view. IMAP IDLE can signal changes while connected. Polling and reconciliation cover interruptions. The gateway has no opportunity to reject mail during SMTP delivery. Clients may see new mail before classification.
+
+| Component | Responsibility | Persistent data |
+| --- | --- | --- |
+| Provider | Holds originals, folders and flags | Mailbox |
+| Python adapter | Discovers work, obtains scores, applies local policy | SQLite progress and action records |
+| Rspamd | Scores message copies, processes requested feedback | Redis statistics and classifier state |
+| Optional dashboard | Shows service health and outcomes | Reads existing service state |
+
+The upstream stack includes a recursive DNS resolver. Requests to external DNS and fuzzy services can disclose information derived from mail even when Rspamd runs locally. The deployment design must document and control these paths. A local resolver alone does not ensure offline operation.
+
+## Target decisions
+
+### Preserve evidence and user intent
+
+Use a non-marking fetch. Send the original message bytes only to a trusted local scanner. Keep transport context separate from message data. Do not invent envelope fields or treat arbitrary Received and Authentication-Results headers as provider assertions. Trust requires a documented provider boundary.
+
+A message location is identified by account, folder, UIDVALIDITY and UID. A move can change that identity. Use confirmed destination mapping where available. Treat Message-ID and content fingerprints as correlation hints, especially with copies. Reconcile ambiguous outcomes without acting on another message.
+
+### Separate observation, action and feedback
+
+1. Record the observed UID and scan outcome. Retry transient errors independently of the discovery cursor.
+2. Evaluate policy. In observation mode the decision ends here. In active modes recheck identity, flags, folder and policy before any change.
+3. For an authorized move, record intent and reconcile the destination before recording success. On reconnect, invalidate unsafe pending work. No permanent deletion or copy-and-expunge fallback.
+4. A dedicated training queue captures a deliberate request. The gateway must not learn from its own verdict or a provider's Junk placement. Distinguish processing a copy from changing Bayes statistics. Never remove the original as part of training.
+
+### Minimize access
+
+Treat IMAP credentials, SQLite, Redis, logs and backups as sensitive. Keep secrets outside the repository. Default to counts, outcome categories and timestamps. Do not store full messages for retries when they can be fetched safely again. Keep management interfaces private. Identify every component that can transfer data off-host.
+
+## Integration evidence still needed
+
+An isolated IMAP service must validate UID handling, flags and reconnect behavior. A real Rspamd and Redis pair must validate identity selection, declined learning and model isolation. A provider pilot must separately verify capabilities and delivery headers. Use synthetic mail throughout. Record component versions, sample size, error counts and observed differences.

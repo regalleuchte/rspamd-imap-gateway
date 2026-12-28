@@ -1,3 +1,4 @@
+# Historical reference only. This file pulls upstream images and uses host-specific paths.
 # Optional: brings the same four containers up via Compose Manager.
 # The recommended install path on Unraid is via Community Applications
 # (one template per container). See unraid/*.xml and README.md.
