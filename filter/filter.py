@@ -202,8 +202,9 @@ BUILTIN_DEFAULTS: dict[str, Any] = {
     "max_learns_per_hour": 50,
     "max_train_per_run": 100,
     "safe_mode_unseen_cap": SAFE_MODE_UNSEEN_CAP,
-    "junk_retention_days": 10,
-    "trained_retention_days": 7,
+    # 0 = off. Old mail is only moved to Trash if the operator asks for it.
+    "junk_retention_days": 0,
+    "trained_retention_days": 0,
     "learn_from_moves": True,
     # Optional. If unset (None), per-account Bayes is keyed by acc.user.
     "bayes_user": None,
@@ -1969,6 +1970,12 @@ def _run_account(acc: Account, db: Db) -> None:
     if not policy.mailbox_writes:
         log.info("observation only: no mailbox changes and no training, "
                  "whatever the other settings say")
+    elif acc.junk_retention_days or acc.trained_retention_days:
+        log.warning(
+            "retention is enabled (junk=%dd, trained=%dd): old mail is moved to Trash, "
+            "where the provider may delete it. A copy keeps its old date.",
+            acc.junk_retention_days, acc.trained_retention_days,
+        )
     # Before the first connection, so no old job can run under a new mode.
     stale = db.enter_mode(acc.mode)
     if stale:

@@ -104,6 +104,10 @@ def test_shadow_ignores_a_return_to_inbox(s, loop):
     s.acc.mode = "shadow"
     s.db.upsert_message(base.MID, J, "sender@example.org", "Example")
     s.m.put(IN, flags=(b"\\Seen", b"$NotJunk"))
+    # Directly as well: at startup the stored folder is cleared anyway.
+    s.run(f.scan_inbox)
+    row = s.db.get_message(base.MID)
+    assert learned(s) == [] and row["pending_learn"] is None and "pending_ham" not in events(s)
     loop(2)
     assert learned(s) == [] and s.db.get_message(base.MID)["pending_learn"] is None
 
@@ -410,3 +414,24 @@ def test_accounts_do_not_share_quarantine(s):
     finally:
         other.close()
     assert jobs(s) == 3 and quarantined(s) == []
+
+
+# ----- retention defaults -------------------------------------------------
+
+
+def test_retention_is_off_by_default(tmp_path, monkeypatch):
+    for name in f._ENV_DEFAULT_OVERRIDES.values():
+        monkeypatch.delenv(name, raising=False)
+    acc = f.load_accounts(write_config(tmp_path, mode="move"))[0]
+    assert acc.junk_retention_days == acc.trained_retention_days == 0
+
+
+def test_enabled_retention_warns_in_active_mode_only(s, loop, caplog):
+    s.acc.junk_retention_days, s.acc.trained_retention_days = 10, 0
+    s.m.put(J, age=21)
+    loop()
+    assert s.m.moves == [(J, T)] and "retention is enabled" in caplog.text
+    caplog.clear()
+    s.acc.mode = "shadow"
+    loop()
+    assert "retention is enabled" not in caplog.text
