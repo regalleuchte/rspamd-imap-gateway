@@ -106,6 +106,14 @@ OBSERVE = Policy(mailbox_writes=False, learn=False)
 ACTIVE = Policy(mailbox_writes=True, learn=True)
 
 
+class ObservationViolation(RuntimeError):
+    """A write or training call was attempted in observation mode.
+
+    This is a bug in the caller. Deliberately not an IMAPClientError, because
+    many helpers catch that and carry on.
+    """
+
+
 @dataclass
 class Account:
     name: str
@@ -795,7 +803,7 @@ def rspamd_scan(
         return None
 
 
-def rspamd_learn(raw: bytes, kind: str, user: str) -> str:
+def rspamd_learn(raw: bytes, kind: str, user: str, *, policy: Policy) -> str:
     """POST to /learnspam or /learnham; classify the controller's reply.
 
     Returns one of:
@@ -816,7 +824,12 @@ def rspamd_learn(raw: bytes, kind: str, user: str) -> str:
     rspamd's controller for classifier identity, so message-header
     injection is the only working path. Must match the recipient used at
     scan time for the data to apply on future deliveries.
+
+    `policy` is required so that no caller can forget it. Raises
+    ObservationViolation before any request if it does not allow learning.
     """
+    if not policy.learn:
+        raise ObservationViolation(f"learn{kind} refused in observation mode")
     assert kind in {"spam", "ham"}
     url = f"{RSPAMD_LEARN_URL}/learn{kind}"
     headers = {"Password": RSPAMD_PASSWORD}
@@ -1150,7 +1163,7 @@ def try_learn(
                 return False
     if not check_rate(db, log, "learn", acc.max_learns_per_hour):
         return False
-    outcome = rspamd_learn(raw, kind, user=acc.bayes_user or acc.user)
+    outcome = rspamd_learn(raw, kind, user=acc.bayes_user or acc.user, policy=acc.policy)
     if outcome == "error":
         log.warning("rspamd learn(%s) failed for %s", kind, msgid)
         db.log_event("learn_failed", msgid, detail=kind)
@@ -1968,6 +1981,11 @@ def _run_account(acc: Account, db: Db) -> None:
         except (IMAPClientError, OSError) as ex:
             log.warning("connection error: %s (backoff %ds)", ex, backoff)
             db.log_event("conn_error", detail=str(ex)[:300])
+        except ObservationViolation as ex:
+            # Nothing was sent. Retrying soon would only hit the same bug.
+            log.critical("observation guard stopped a forbidden call: %s", ex)
+            db.log_event("observation_violation", detail=str(ex)[:300])
+            backoff = RECONNECT_MAX_BACKOFF
         except Exception as ex:  # noqa: BLE001 - last-resort guard
             # Use error+truncated str rather than log.exception(): the full
             # traceback can echo the IMAP password back if the underlying

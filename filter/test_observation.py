@@ -129,3 +129,47 @@ def test_shadow_leaves_training_copies_in_place(s, loop):
     loop(2)
     assert s.m.writes == [] and s.m.snapshot() == before
     assert learned(s) == []
+
+
+# ----- second layer: a forgotten call site must fail, not write ------------
+
+
+@pytest.mark.parametrize("kind", ["spam", "ham"])
+def test_learn_call_refuses_before_any_request(s, kind):
+    s.calls.clear()
+    with pytest.raises(f.ObservationViolation):
+        f.rspamd_learn(RAW, kind, user="u@example.com", policy=f.OBSERVE)
+    assert s.calls == []
+
+
+def test_learn_call_needs_a_policy(s):
+    with pytest.raises(TypeError):
+        f.rspamd_learn(RAW, "spam", user="u@example.com")
+
+
+def test_learning_helper_refuses_in_shadow(s):
+    s.acc.mode = "shadow"
+    s.m.put(s.acc.spam_train)
+    with pytest.raises(f.ObservationViolation):
+        s.run(f.drain_train_spam)
+    assert learned(s) == [] and s.m.moves == []
+
+
+def test_violation_is_recorded_and_backs_off(s, loop, monkeypatch):
+    """A forgotten call site must neither pass silently nor reconnect in a tight loop."""
+    s.acc.mode = "shadow"
+    s.m.put(IN)
+    slept = []
+
+    def sleep(seconds):
+        slept.append(seconds)
+        if len(slept) == f.RECONNECT_MAX_BACKOFF:
+            f.SHUTDOWN.set()
+
+    monkeypatch.setattr(f.time, "sleep", sleep)
+    monkeypatch.setattr(
+        f, "scan_inbox", lambda *a: f.rspamd_learn(RAW, "spam", "u", policy=s.acc.policy)
+    )
+    loop(0)
+    assert "observation_violation" in events(s) and learned(s) == []
+    assert s.connections == 1 and len(slept) == f.RECONNECT_MAX_BACKOFF

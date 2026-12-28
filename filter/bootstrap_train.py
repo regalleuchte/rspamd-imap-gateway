@@ -95,7 +95,9 @@ def main() -> int:
                 print(f"[dry-run] would learn-{args.kind}: uid={uid} subj={short!r}")
                 ok_count += 1
                 continue
-            outcome = rspamd_learn(raw, args.kind, user=acc.bayes_user or acc.user)
+            outcome = rspamd_learn(
+                raw, args.kind, user=acc.bayes_user or acc.user, policy=acc.policy
+            )
             if outcome in ("learned", "already", "declined"):
                 ok_count += 1
                 learned_uids.append(uid)

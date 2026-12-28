@@ -104,32 +104,32 @@ class _FakeIMAP:
 def test_rspamd_learn_200_is_learned(monkeypatch):
     monkeypatch.setattr(f.requests, "post",
                         lambda *a, **k: _FakeResp(200, '{"success":true}'))
-    assert f.rspamd_learn(b"raw", "ham", user="u") == "learned"
+    assert f.rspamd_learn(b"raw", "ham", user="u", policy=f.ACTIVE) == "learned"
 
 
 def test_rspamd_learn_208_is_already(monkeypatch):
     monkeypatch.setattr(f.requests, "post",
                         lambda *a, **k: _FakeResp(208, '{"error":"already learned"}'))
-    assert f.rspamd_learn(b"raw", "ham", user="u") == "already"
+    assert f.rspamd_learn(b"raw", "ham", user="u", policy=f.ACTIVE) == "already"
 
 
 def test_rspamd_learn_204_is_declined(monkeypatch):
     # 204: request processed, nothing learned (too few tokens, or already
     # in that class). Retrying the identical bytes is always futile.
     monkeypatch.setattr(f.requests, "post", lambda *a, **k: _FakeResp(204, ""))
-    assert f.rspamd_learn(b"raw", "ham", user="u") == "declined"
+    assert f.rspamd_learn(b"raw", "ham", user="u", policy=f.ACTIVE) == "declined"
 
 
 def test_rspamd_learn_5xx_is_error(monkeypatch):
     monkeypatch.setattr(f.requests, "post", lambda *a, **k: _FakeResp(503, "busy"))
-    assert f.rspamd_learn(b"raw", "ham", user="u") == "error"
+    assert f.rspamd_learn(b"raw", "ham", user="u", policy=f.ACTIVE) == "error"
 
 
 def test_rspamd_learn_4xx_is_error(monkeypatch):
     # An auth/config 4xx must stay retryable - not be mistaken for a
     # per-message decline that would mark the message unlearnable.
     monkeypatch.setattr(f.requests, "post", lambda *a, **k: _FakeResp(403, "forbidden"))
-    assert f.rspamd_learn(b"raw", "ham", user="u") == "error"
+    assert f.rspamd_learn(b"raw", "ham", user="u", policy=f.ACTIVE) == "error"
 
 
 def test_rspamd_learn_network_exception_is_error(monkeypatch):
@@ -137,7 +137,7 @@ def test_rspamd_learn_network_exception_is_error(monkeypatch):
         raise f.requests.RequestException("connection refused")
 
     monkeypatch.setattr(f.requests, "post", boom)
-    assert f.rspamd_learn(b"raw", "ham", user="u") == "error"
+    assert f.rspamd_learn(b"raw", "ham", user="u", policy=f.ACTIVE) == "error"
 
 
 # ----- try_learn: act on the classified outcome -----------------------------
