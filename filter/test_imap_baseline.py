@@ -216,3 +216,19 @@ def test_repeated_full_fetch_of_unchanged_junk(s):
     s.run(f.poll_junk)
     s.run(f.poll_junk)
     assert s.m.bodies == [(J, uid), (J, uid)]
+
+
+def test_new_copy_with_known_id_teaches_ham_after_junk_was_emptied(s):
+    """State is keyed by Message-ID, so a second spam copy looks like a user revert."""
+    s.acc.mode, s.acc.move_grace_seconds, s.score = "move", 0, 12
+    s.acc.learn_grace_seconds = 0
+    s.m.put(IN)
+    s.run(f.scan_inbox)
+    s.run(f.execute_due_moves)
+    s.run(f.poll_junk)
+    s.m.box[J].clear()
+    s.m.put(IN)
+    s.run(f.scan_inbox)
+    s.run(f.poll_junk)
+    assert [c[0] for c in s.calls] == ["checkv2", "learnham"]
+    assert len(s.m.box[IN]) == 1

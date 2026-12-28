@@ -43,3 +43,7 @@ accounts.*.yml
 secrets/
 local/
 *.bundle
+
+# Personal tool settings
+*.local.json
+*.local.md

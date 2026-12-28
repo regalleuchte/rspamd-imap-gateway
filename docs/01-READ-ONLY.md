@@ -6,6 +6,23 @@ A new operator must be able to measure classification on a populated mailbox wit
 
 Follow the account loop and each side-effecting helper in `filter/filter.py`. Cover folder discovery, selection, scoring, move queues, Junk polling, training, cleanup, reconnects and shutdown. Check `filter/bootstrap_train.py` separately. Keep the database backward compatible or supply a reversible migration.
 
+These functions write today. Treat the list as a starting point and search again:
+
+| Function | Effect |
+| --- | --- |
+| `ensure_folders` | Creates and subscribes folders |
+| `_run_account`, `select_with_uidvalidity_check` | Select folders read-write |
+| `scan_inbox` | Flags mail, learns or schedules learning on a return to Inbox |
+| `execute_due_moves` | Moves mail to Junk |
+| `poll_junk`, `process_pending_learns` | Learn |
+| `_drain_train_folder` | Learns and moves |
+| `retention_sweep`, `_sweep_folder_to_trash` | Moves to Trash |
+| `bootstrap_train.py` | Learns and moves |
+
+Use two layers. The account loop decides from one policy object which steps run. Independently, the IMAP client and the learning call used in observation refuse every write and raise. The second layer catches a forgotten call site.
+
+Do not restructure state or rewrite the scan loop here. That is M4.
+
 | Operation | Required outcome in shadow |
 | --- | --- |
 | Connect and discover | Verified TLS, list folders, read-only select via EXAMINE. Missing optional folders are acceptable. |
@@ -15,7 +32,7 @@ Follow the account loop and each side-effecting helper in `filter/filter.py`. Co
 | Learn, create, subscribe, mark, move, clean up | No attempt. No IMAP write even if the server would reject it. No training request from the adapter. |
 | Training CLI | Refuse a mutating invocation for a shadow account before login. An explicit dry run may inspect read-only. |
 
-Scope the guarantee precisely. Scoring can still update local Rspamd statistics or trigger external modules. Disable implicit learning in the observation profile and verify effective settings before claiming model state is frozen.
+Scope the guarantee precisely. Scoring can still update local Rspamd statistics or trigger external modules. The Rspamd profile is corrected in [M2](02-TRUSTWORTHY-SCORES.md), so do not claim frozen model state or meaningful scores yet.
 
 ## Test sequence
 

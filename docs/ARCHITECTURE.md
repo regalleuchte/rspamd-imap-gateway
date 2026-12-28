@@ -35,3 +35,17 @@ Treat IMAP credentials, SQLite, Redis, logs and backups as sensitive. Keep secre
 ## Integration evidence still needed
 
 An isolated IMAP service must validate UID handling, flags and reconnect behavior. A real Rspamd and Redis pair must validate identity selection, declined learning and model isolation. A provider pilot must separately verify capabilities and delivery headers. Use synthetic mail throughout. Record component versions, sample size, error counts and observed differences.
+
+## Decision log
+
+Add new entries at the end. State the reason and what it costs.
+
+| Date | Decision | Reason and consequence |
+| --- | --- | --- |
+| 2026-12-28 | Extend the inherited service step by step instead of rewriting it | The defects are localized and now covered by tests. Message state is the exception and is replaced in M4. |
+| 2026-12-28 | Only dedicated training folders train | Mail clients and provider filters also move mail to Junk, and a move carries no author. Users need one extra folder instead of the Junk button. |
+| 2026-12-28 | Pilot in observation before state and training work | Real scores decide whether the remaining milestones are worth it. The pilot accepts known gaps such as unscored mail without Message-ID. |
+| 2026-12-28 | Pass identity as a `Deliver-To` request header | Verified with Rspamd 4.3.4 for scan and learn. Keeps message bytes original. Recheck when changing the Rspamd version. |
+| 2026-12-28 | License the fork under AGPL-3.0-only | Modified versions offered over a network must publish their source. Upstream code keeps its MIT terms. Changing the license later needs the consent of every contributor. |
+
+Open questions for the maintainer: keep or remove the inherited dashboard and Unraid files (M6).

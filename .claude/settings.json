@@ -1,0 +1,19 @@
+{
+  "attribution": {
+    "commit": "",
+    "pr": "",
+    "sessionUrl": false
+  },
+  "permissions": {
+    "allow": [
+      "Bash(.venv/bin/python -m pytest *)",
+      "Bash(docker compose -f integration/compose.yml *)"
+    ],
+    "deny": [
+      "Read(.env)",
+      "Read(accounts.yml)",
+      "Read(secrets/**)",
+      "Read(state/**)"
+    ]
+  }
+}

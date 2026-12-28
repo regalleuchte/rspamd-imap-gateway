@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Local integration environment. Synthetic mail only. Loopback ports only.
+# Mounts the repository's own Rspamd files, so tests see the real configuration.
+name: rig-integration
+services:
+  redis:
+    image: redis:8.8.6-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    ports: ["127.0.0.1:26379:6379"]
+  rspamd:
+    image: rspamd/rspamd:4.3.4
+    depends_on: [redis]
+    ports: ["127.0.0.1:21333:11333", "127.0.0.1:21334:11334"]
+    volumes:
+      - ../rspamd/local.d:/repo-local.d:ro
+      - ./rspamd:/integration-local.d:ro
+    # Repository settings first, then the test-only connection settings.
+    user: root
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        mkdir -p /etc/rspamd/local.d
+        for f in /repo-local.d/*.conf /repo-local.d/*.inc; do cp "$$f" /etc/rspamd/local.d/; done
+        cp /integration-local.d/* /etc/rspamd/local.d/
+        chmod -R a+rX /etc/rspamd/local.d
+        exec rspamd -f -u _rspamd -g _rspamd
