@@ -10,6 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 import test_learn as helpers
+from imapclient.exceptions import IMAPClientError
 
 f, log = helpers.f, helpers.LOG
 MID = "sample@example.org"
@@ -21,23 +22,77 @@ IN, J, T = "INBOX", "Junk", "Trash"
 
 
 class Mail:
-    """Small subset of IMAP. UID n:* includes the last UID even if n is larger."""
+    """Small subset of IMAP. UID n:* includes the last UID even if n is larger.
+
+    `log` records every command that reached the server, `writes` those that
+    can change the mailbox. Opening a folder read-write counts as a write.
+    """
 
     def __init__(self, names):
         self.box = {name: {} for name in names}
+        self.subscribed = set(names)
         self.moves, self.bodies = [], []
+        self.log, self.writes = [], []
         self.idx = 0
+
+    def _record(self, command, *args, write=False):
+        self.log.append((command, *args))
+        if write:
+            self.writes.append((command, *args))
+
+    def snapshot(self):
+        """Everything a user could notice: folders, subscriptions, UIDs, flags, bytes."""
+        return {name: dict(box) for name, box in self.box.items()}, set(self.subscribed)
+
+    def login(self, user, password):
+        self._record("LOGIN")
+
+    def logout(self):
+        self._record("LOGOUT")
+
+    def has_capability(self, name):
+        return True
+
+    def list_folders(self):
+        self._record("LIST")
+        return [((), b"/", name) for name in self.box]
+
+    def create_folder(self, name):
+        self._record("CREATE", name, write=True)
+        self.box[name] = {}
+
+    def subscribe_folder(self, name):
+        self._record("SUBSCRIBE", name, write=True)
+        self.subscribed.add(name)
+
+    def add_flags(self, uid, flags):
+        self._record("STORE", self.name, uid, write=True)
+        data, old, day = self.box[self.name][uid]
+        self.box[self.name][uid] = (data, (*old, *flags), day)
+
+    def idle(self):
+        self._record("IDLE")
+
+    def idle_check(self, timeout=None):
+        return [(1, b"EXISTS")]
+
+    def idle_done(self):
+        self._record("DONE")
 
     def put(self, name, data=RAW, flags=(), age=0):
         self.idx += 1
         self.box[name][self.idx] = (data, flags, date.today() - timedelta(days=age))
         return self.idx
 
-    def select_folder(self, name, **kwargs):
+    def select_folder(self, name, readonly=False):
+        self._record("EXAMINE" if readonly else "SELECT", name, write=not readonly)
+        if name not in self.box:
+            raise IMAPClientError(f"no such folder: {name}")
         self.name = name
         return {b"UIDVALIDITY": 100}
 
     def search(self, keys):
+        self._record("SEARCH", self.name)
         box = self.box[self.name]
         ids = sorted(box)
         if "UID" in keys and ids:
@@ -53,6 +108,7 @@ class Mail:
         return ids
 
     def fetch(self, ids, fields):
+        self._record("FETCH", self.name, *fields)
         out = {}
         for uid in ids:
             if uid not in self.box[self.name]:
@@ -67,6 +123,7 @@ class Mail:
         return out
 
     def move(self, ids, target):
+        self._record("MOVE", self.name, target, write=True)
         for uid in ids:
             self.idx += 1
             self.box[target][self.idx] = self.box[self.name].pop(uid)
@@ -101,6 +158,7 @@ def s(tmp_path, monkeypatch):
 
 
 def test_shadow_sweeps_old_junk_even_without_learning(s):
+    s.acc.mode = "shadow"
     s.acc.learn_from_moves = False
     s.m.put(J, age=21)
     s.run(f.retention_sweep)
@@ -116,6 +174,7 @@ def test_zero_retention_disables_both_sweeps(s):
 
 
 def test_shadow_executes_training_and_moves_copy(s):
+    s.acc.mode = "shadow"
     s.m.put(s.acc.ham_train, age=90)
     s.run(f.drain_train_ham)
     s.run(f.retention_sweep)

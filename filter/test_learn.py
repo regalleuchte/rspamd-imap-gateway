@@ -43,7 +43,8 @@ def _mk_account(**over):
         inbox="INBOX", junk="Junk", trash="Trash",
         spam_train="Junk/Train-Spam", trained_spam="Junk/Trained-Spam",
         ham_train="Junk/Train-Ham", trained_ham="Junk/Trained-Ham",
-        mode="shadow", threshold=8.0, min_threshold_allowed=5.0,
+        # Learning and moving need an active mode. Observation has its own tests.
+        mode="move", threshold=8.0, min_threshold_allowed=5.0,
         reject_score_above=100.0,
         move_grace_seconds=60, learn_grace_seconds=300, idle_timeout=1500,
         poll_interval=600, junk_poll_interval=120,
