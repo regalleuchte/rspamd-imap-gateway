@@ -157,14 +157,6 @@ def s(tmp_path, monkeypatch):
     db.close()
 
 
-def test_shadow_sweeps_old_junk_even_without_learning(s):
-    s.acc.mode = "shadow"
-    s.acc.learn_from_moves = False
-    s.m.put(J, age=21)
-    s.run(f.retention_sweep)
-    assert s.m.moves == [(J, T)]
-
-
 def test_zero_retention_disables_both_sweeps(s):
     s.acc.junk_retention_days = s.acc.trained_retention_days = 0
     for name in [J, s.acc.trained_ham, s.acc.trained_spam]:
@@ -173,8 +165,7 @@ def test_zero_retention_disables_both_sweeps(s):
     assert not s.m.moves
 
 
-def test_shadow_executes_training_and_moves_copy(s):
-    s.acc.mode = "shadow"
+def test_active_mode_trains_and_sweeps_the_old_copy(s):
     s.m.put(s.acc.ham_train, age=90)
     s.run(f.drain_train_ham)
     s.run(f.retention_sweep)

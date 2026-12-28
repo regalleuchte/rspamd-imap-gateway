@@ -6,6 +6,7 @@ Hard rules enforced in this file:
     mail provider's responsibility.
   * Fail closed: on any uncertainty (rspamd unreachable, parse error,
     folder missing) keep messages in their current folder.
+  * Observation (`shadow`) reads and scores only. See Policy.
   * No autolearn from rspamd scoring. Bayes learns only from explicit
     user moves (or the Train-Spam folder).
 """
@@ -89,6 +90,22 @@ SHUTDOWN = threading.Event()
 # ---------------------------------------------------------------------------
 
 
+@dataclass(frozen=True)
+class Policy:
+    """What the service may do for one account.
+
+    Derived from the mode and nothing else, so no other setting, old job or
+    call site can widen it.
+    """
+
+    mailbox_writes: bool  # open read-write, create, subscribe, flag, move
+    learn: bool  # training requests and jobs that lead to them
+
+
+OBSERVE = Policy(mailbox_writes=False, learn=False)
+ACTIVE = Policy(mailbox_writes=True, learn=True)
+
+
 @dataclass
 class Account:
     name: str
@@ -138,6 +155,11 @@ class Account:
     # Populated at runtime once IMAP delimiter is known.
     delimiter: str = "/"
     folder_map: dict[str, str] = field(default_factory=dict)
+
+    @property
+    def policy(self) -> Policy:
+        # Anything but a known active mode observes.
+        return ACTIVE if self.mode in ("flag", "move") else OBSERVE
 
 
 # Built-in defaults applied unless overridden in accounts.yml `defaults:` or in
@@ -867,7 +889,9 @@ def detect_special_folders(client: IMAPClient) -> dict[str, str]:
     return out
 
 
-def ensure_folders(client: IMAPClient, log: logging.Logger, fmap: dict[str, str]) -> None:
+def ensure_folders(
+    client: IMAPClient, log: logging.Logger, fmap: dict[str, str], policy: Policy
+) -> None:
     # Don't trust LIST alone: some servers return placeholders (\Noselect /
     # \NonExistent) for parents whose children we created earlier, which
     # confuses a name-only existence check. Probe with SELECT instead.
@@ -878,8 +902,13 @@ def ensure_folders(client: IMAPClient, log: logging.Logger, fmap: dict[str, str]
     # lead to two parallel "Junk" / "Spam" hierarchies and chaos in the
     # user's mailbox (we hit this exact problem during initial setup).
     # We only auto-create the filter-specific training folders.
-    REQUIRED = ("inbox", "junk", "trash")
-    AUTO_CREATE = ("spam_train", "trained_spam", "ham_train", "trained_ham")
+    #
+    # Observation reads the inbox and nothing else, so no other folder has to
+    # exist and none is created.
+    REQUIRED: tuple[str, ...] = ("inbox", "junk", "trash")
+    AUTO_CREATE: tuple[str, ...] = ("spam_train", "trained_spam", "ham_train", "trained_ham")
+    if not policy.mailbox_writes:
+        REQUIRED, AUTO_CREATE = ("inbox",), ()
 
     missing: list[str] = []
     for key in REQUIRED:
@@ -1159,7 +1188,9 @@ def scan_inbox(
     fmap: dict[str, str],
     state: "AccountState | None" = None,
 ) -> None:
-    uv = select_with_uidvalidity_check(client, db, fmap["inbox"], log)
+    uv = select_with_uidvalidity_check(
+        client, db, fmap["inbox"], log, readonly=not acc.policy.mailbox_writes
+    )
     # High-water UID bookmark: the filter never scans mail that already
     # existed when it first saw this (folder, uidvalidity). The first
     # pass per uv records the current max UID and returns without
@@ -1246,7 +1277,8 @@ def scan_inbox(
             # *seen*; gating this on `uid in unseen` would silently drop
             # the most common ham signal. prior_folder flips to inbox
             # after the upsert above, so this branch fires only once.
-            reverted = prior_folder == fmap["junk"]
+            # Observation takes no feedback and scores the message instead.
+            reverted = acc.policy.learn and prior_folder == fmap["junk"]
             if reverted:
                 if NOTJUNK_KEYWORD in flags:
                     # User intent confirmed by $NotJunk keyword skips grace.
@@ -1781,6 +1813,10 @@ def _run_account(acc: Account, db: Db) -> None:
     log = logging.getLogger(acc.name)
     threading.current_thread().name = acc.name
     state = AccountState()
+    policy = acc.policy
+    if not policy.mailbox_writes:
+        log.info("observation only: no mailbox changes and no training, "
+                 "whatever the other settings say")
     backoff = RECONNECT_MIN_BACKOFF
 
     while not SHUTDOWN.is_set():
@@ -1827,7 +1863,7 @@ def _run_account(acc: Account, db: Db) -> None:
                             log.info("remapped %s: %s -> %s", key, cur, remapped)
                             setattr(acc, key, remapped)
             acc.folder_map = build_folder_map(acc, delim)
-            ensure_folders(client, log, acc.folder_map)
+            ensure_folders(client, log, acc.folder_map, policy)
             idle_cap = client.has_capability("IDLE")
             log.info("connected, delimiter=%r, mode=%s, IMAP IDLE=%s",
                      delim, acc.mode, "yes" if idle_cap else "no")
@@ -1843,25 +1879,29 @@ def _run_account(acc: Account, db: Db) -> None:
                 heartbeat()
                 db.prune_rate()
 
-                drain_train_spam(client, db, log, acc, acc.folder_map)
-                if SHUTDOWN.is_set():
-                    break
-                drain_train_ham(client, db, log, acc, acc.folder_map)
-                if SHUTDOWN.is_set():
-                    break
+                if policy.learn:
+                    drain_train_spam(client, db, log, acc, acc.folder_map)
+                    if SHUTDOWN.is_set():
+                        break
+                    drain_train_ham(client, db, log, acc, acc.folder_map)
+                    if SHUTDOWN.is_set():
+                        break
 
                 scan_inbox(client, db, log, acc, acc.folder_map, state)
                 if SHUTDOWN.is_set():
                     break
-                execute_due_moves(client, db, log, acc, acc.folder_map)
+                if policy.mailbox_writes:
+                    execute_due_moves(client, db, log, acc, acc.folder_map)
 
                 now = time.monotonic()
-                if now - state.last_junk_poll >= acc.junk_poll_interval:
+                # The Junk poll only serves learning from user moves.
+                if policy.learn and now - state.last_junk_poll >= acc.junk_poll_interval:
                     poll_junk(client, db, log, acc, acc.folder_map)
                     state.last_junk_poll = now
 
                 if now - state.last_retention >= acc.retention_check_interval:
-                    retention_sweep(client, db, log, acc, acc.folder_map)
+                    if policy.mailbox_writes:
+                        retention_sweep(client, db, log, acc, acc.folder_map)
                     # Keep the local DB bounded over years of uptime.
                     # `messages` rows we no longer need for revert
                     # detection get dropped once last_seen is older than
@@ -1896,7 +1936,9 @@ def _run_account(acc: Account, db: Db) -> None:
                 # does not leave the account thread blocked for up to
                 # idle_timeout (~25 min). Also keeps the IDLE chunk well under
                 # any server-side IDLE cap (RFC 2177 mentions 29 min).
-                client.select_folder(acc.folder_map["inbox"])
+                client.select_folder(
+                    acc.folder_map["inbox"], readonly=not policy.mailbox_writes
+                )
                 wait = min(acc.idle_timeout, max(30, acc.junk_poll_interval))
                 # 30s idle_chunk keeps us comfortably below the 60s socket
                 # timeout, so a hung peer is detected within one chunk and
