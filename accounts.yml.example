@@ -1,6 +1,8 @@
 # Development fixture only. Do not supply real credentials.
-# In this baseline even shadow can create and subscribe to training folders.
-# Retention and learning are explicitly disabled for this example.
+# shadow (the default) only reads the inbox and scores new mail. It ignores the
+# learning and retention settings below. ssl: false is rejected in every mode.
+# Retention is off by default. Values above 0 move old mail to Trash in flag
+# and move, where the provider may delete it.
 accounts:
   - name: example
     imap_host: imap.example.org
