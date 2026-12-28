@@ -5,8 +5,12 @@ These tests run the real account loop against the synthetic mailbox from
 test_imap_baseline. Both Rspamd endpoints are stubbed.
 """
 
+import ssl
+
 import pytest
 import test_imap_baseline as base
+import yaml
+from imapclient import IMAPClient
 
 f, IN, J, T, RAW = base.f, base.IN, base.J, base.T, base.RAW
 s = base.s  # the shared fixture
@@ -173,3 +177,105 @@ def test_violation_is_recorded_and_backs_off(s, loop, monkeypatch):
     loop(0)
     assert "observation_violation" in events(s) and learned(s) == []
     assert s.connections == 1 and len(slept) == f.RECONNECT_MAX_BACKOFF
+
+
+ALLOWED = {
+    "login", "logout", "has_capability", "list_folders", "select_folder",
+    "search", "fetch", "idle", "idle_check", "idle_done",
+}
+
+
+@pytest.fixture
+def guard(s):
+    s.m.log.clear()
+    s.m.writes.clear()
+    return f.ReadOnlyClient(s.m)
+
+
+def test_guard_refuses_everything_not_listed(guard):
+    """Checked against the real client, so new library methods are refused too."""
+    public = {n for n in dir(IMAPClient) if not n.startswith("_") and callable(getattr(IMAPClient, n))}
+    assert ALLOWED < public and {"move", "append", "expunge", "add_flags"} < public
+    for name in (public - ALLOWED) | {"_imap", "_raw_command"}:
+        with pytest.raises(f.ObservationViolation):
+            getattr(guard, name)
+
+
+def test_guard_opens_folders_read_only(s, guard):
+    for call in (lambda: guard.select_folder(IN), lambda: guard.select_folder(IN, readonly=False)):
+        with pytest.raises(f.ObservationViolation):
+            call()
+    assert s.m.log == []
+    guard.select_folder(IN, readonly=True)
+    assert s.m.log == [("EXAMINE", IN)]
+
+
+@pytest.mark.parametrize("item", [
+    b"BODY[]", "BODY[TEXT]", b"body[]", "RFC822", b"RFC822.TEXT",
+    b"BODY.PEEK[] BODY[]", b"FLAGS BODY[]", b"BODY.PEEK[]\r\nX",
+])
+def test_guard_refuses_fetches_that_could_mark_mail(s, guard, item):
+    with pytest.raises(f.ObservationViolation):
+        guard.fetch([1], [b"FLAGS", item])
+    with pytest.raises(f.ObservationViolation):
+        guard.fetch([1], item)
+    assert s.m.log == []
+
+
+def test_guard_allows_peeking(s, guard):
+    uid = s.m.put(IN)
+    guard.select_folder(IN, readonly=True)
+    items = [b"BODY.PEEK[]", b"FLAGS", b"INTERNALDATE"]
+    assert guard.fetch([uid], items)[uid][b"BODY[]"] == RAW
+    guard.fetch([uid], [b"BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)]"])
+
+
+@pytest.mark.parametrize("step", [
+    "drain_train_spam", "drain_train_ham", "poll_junk", "retention_sweep",
+])
+def test_forgotten_step_is_stopped_in_the_loop(s, loop, monkeypatch, step):
+    """Simulate a missing policy check by calling a writing step from the scan."""
+    s.acc.mode = "shadow"
+    s.acc.junk_retention_days = 1
+    s.m.put(J, age=21)
+    s.m.put(s.acc.spam_train, mail(2))
+    s.m.put(s.acc.ham_train, mail(3))
+    before = s.m.snapshot()
+    monkeypatch.setattr(f, "RECONNECT_MAX_BACKOFF", 1)
+    monkeypatch.setattr(f, "scan_inbox", lambda *a: getattr(f, step)(*a[:5]))
+    loop(0)
+    assert "observation_violation" in events(s)
+    assert s.m.writes == [] and s.m.snapshot() == before and learned(s) == []
+
+
+def test_active_mode_gets_the_plain_client(s, loop):
+    s.acc.mode = "flag"
+    s.score = 12
+    uid = s.m.put(IN)
+    loop()
+    assert ("STORE", IN, uid) in s.m.writes
+
+
+# ----- transport ----------------------------------------------------------
+
+
+def write_config(tmp_path, **extra):
+    account = dict(name="a", user="u@example.org", password="x", imap_host="imap.example.org")
+    path = tmp_path / "accounts.yml"
+    path.write_text(yaml.safe_dump({"accounts": [{**account, **extra}]}))
+    return path
+
+
+@pytest.mark.parametrize("mode", ["shadow", "flag", "move"])
+def test_plaintext_login_is_rejected(tmp_path, mode):
+    with pytest.raises(SystemExit, match="ssl"):
+        f.load_accounts(write_config(tmp_path, mode=mode, ssl=False))
+    assert f.load_accounts(write_config(tmp_path, mode=mode))[0].ssl is True
+
+
+def test_connection_uses_verified_tls(s, loop):
+    s.acc.ssl = False  # even if validation was bypassed
+    loop()
+    context = s.connect_args["ssl_context"]
+    assert s.connect_args["ssl"] is True
+    assert context.verify_mode == ssl.CERT_REQUIRED and context.check_hostname

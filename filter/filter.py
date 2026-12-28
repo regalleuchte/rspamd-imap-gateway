@@ -322,6 +322,10 @@ def load_accounts(path: Path) -> list[Account]:
 def validate_account(acc: Account) -> None:
     if acc.mode not in VALID_MODES:
         raise SystemExit(f"{acc.name}: invalid mode {acc.mode!r}")
+    if not acc.ssl:
+        raise SystemExit(
+            f"{acc.name}: ssl must be true, the password is never sent in plaintext"
+        )
     # acc.user is the bayes_user fallback when no explicit bayes_user is
     # configured, and the value ends up in a Delivered-To header we
     # inject into the rspamd /learn body. Reject CR/LF here for the same
@@ -856,6 +860,62 @@ def rspamd_learn(raw: bytes, kind: str, user: str, *, policy: Policy) -> str:
 # ---------------------------------------------------------------------------
 # IMAP helpers
 # ---------------------------------------------------------------------------
+
+
+class ReadOnlyClient:
+    """IMAP client for observation. Refuses anything that is not listed here.
+
+    Second layer behind Policy: a forgotten call site raises before a command
+    is sent, even if the server would have rejected it.
+    """
+
+    _ALLOWED = frozenset({
+        "login", "logout", "has_capability", "list_folders", "search",
+        "idle", "idle_check", "idle_done",
+    })
+    # Items that cannot set \Seen. BODY[...] and RFC822 without PEEK do.
+    _FETCH_ITEM = re.compile(
+        r"FLAGS|INTERNALDATE|RFC822\.SIZE|BODY\.PEEK\[[^\]\r\n]*\]", re.IGNORECASE
+    )
+
+    def __init__(self, client: IMAPClient) -> None:
+        self._client = client
+
+    def __getattr__(self, name: str) -> Any:
+        if name in self._ALLOWED:
+            return getattr(self._client, name)
+        raise ObservationViolation(f"IMAP {name} refused in observation mode")
+
+    def select_folder(self, folder: str, readonly: bool = False) -> dict:
+        if not readonly:
+            raise ObservationViolation("read-write folder selection refused in observation mode")
+        return self._client.select_folder(folder, readonly=True)
+
+    def fetch(self, messages: list[int], data: Any) -> dict:
+        items = [data] if isinstance(data, (str, bytes)) else list(data)
+        for item in items:
+            text = item.decode("ascii", "replace") if isinstance(item, bytes) else str(item)
+            if not self._FETCH_ITEM.fullmatch(text):
+                raise ObservationViolation(f"IMAP fetch of {text!r} refused in observation mode")
+        return self._client.fetch(messages, items)
+
+
+def open_client(acc: Account, read_only: bool = False) -> IMAPClient | ReadOnlyClient:
+    """Connect without logging in. The only place that creates an IMAP client.
+
+    Always verified implicit TLS: host name check and system CA bundle, pinned
+    here so a future imapclient version cannot silently relax the default.
+    """
+    client = IMAPClient(
+        acc.imap_host,
+        port=acc.imap_port,
+        ssl=True,
+        ssl_context=ssl.create_default_context(),
+        timeout=60,
+    )
+    if read_only or not acc.policy.mailbox_writes:
+        return ReadOnlyClient(client)
+    return client
 
 
 def detect_delimiter(client: IMAPClient) -> str:
@@ -1833,20 +1893,10 @@ def _run_account(acc: Account, db: Db) -> None:
     backoff = RECONNECT_MIN_BACKOFF
 
     while not SHUTDOWN.is_set():
-        client: IMAPClient | None = None
+        client: IMAPClient | ReadOnlyClient | None = None
         try:
             log.info("connecting to %s:%d as %s", acc.imap_host, acc.imap_port, acc.user)
-            # Pin a strict TLS context so a future imapclient version cannot
-            # silently relax the default - we want hostname verification and
-            # the system CA bundle, no exceptions.
-            ssl_ctx = ssl.create_default_context() if acc.ssl else None
-            client = IMAPClient(
-                acc.imap_host,
-                port=acc.imap_port,
-                ssl=acc.ssl,
-                ssl_context=ssl_ctx,
-                timeout=60,
-            )
+            client = open_client(acc)
             client.login(acc.user, acc.password)
             delim = detect_delimiter(client)
             acc.delimiter = delim
