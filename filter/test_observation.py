@@ -279,3 +279,134 @@ def test_connection_uses_verified_tls(s, loop):
     context = s.connect_args["ssl_context"]
     assert s.connect_args["ssl"] is True
     assert context.verify_mode == ssl.CERT_REQUIRED and context.check_hostname
+
+
+# ----- old jobs and mode changes ------------------------------------------
+
+
+def seed_jobs(s):
+    """A due move, a due spam learn and a due ham learn from an earlier run."""
+    move, spam, ham = s.m.put(IN, mail(1)), s.m.put(J, mail(2)), s.m.put(IN, mail(3))
+    s.db.add_pending_move(100, move, "m1@example.org")
+    s.db.conn.execute("UPDATE pending_move SET flag_at=1")
+    s.db.upsert_message("m1@example.org", IN, "sender@example.org", "Example")
+    for msgid, folder, kind in (("m2@example.org", J, "spam"), ("m3@example.org", IN, "ham")):
+        s.db.upsert_message(msgid, folder, "sender@example.org", "Example")
+        s.db.update_message(msgid, pending_learn=kind, pending_learn_at=1)
+    # Scored above the threshold, as a move recorded by the service would be.
+    s.db.conn.execute("UPDATE messages SET our_score=12")
+    s.db.set_scan_bookmark(IN, 100, ham)
+    return move, spam, ham
+
+
+def jobs(s):
+    moves = s.db.conn.execute("SELECT COUNT(*) FROM pending_move").fetchone()[0]
+    learns = s.db.conn.execute("SELECT COUNT(*) FROM messages WHERE pending_learn IS NOT NULL")
+    return moves + learns.fetchone()[0]
+
+
+def quarantined(s):
+    return sorted(r[0] for r in s.db.conn.execute("SELECT kind FROM quarantined_intent"))
+
+
+@pytest.fixture
+def due(s):
+    s.acc.learn_grace_seconds = s.acc.move_grace_seconds = 0
+    s.score = 12
+    return s
+
+
+def test_active_mode_executes_its_own_due_jobs(due, loop):
+    """Control: without a mode change the seeded jobs are real."""
+    s = due
+    s.db.enter_mode("move")
+    move, *_ = seed_jobs(s)
+    loop()
+    assert s.m.moves == [(IN, J)] and sorted(learned(s)) == ["learnham", "learnspam"]
+
+
+@pytest.mark.parametrize("before", ["move", None])
+def test_shadow_quarantines_old_jobs_for_good(due, loop, before):
+    s = due
+    if before:
+        s.db.enter_mode(before)
+    seed_jobs(s)
+    state = s.m.snapshot()
+    s.acc.mode = "shadow"
+    loop()
+    assert jobs(s) == 0 and quarantined(s) == ["learn_ham", "learn_spam", "move"]
+    s.acc.mode = "move"
+    loop(2)
+    assert s.m.snapshot() == state and s.m.moves == [] and learned(s) == []
+
+
+@pytest.mark.parametrize("before, after", [("move", "flag"), ("shadow", "move"), (None, "move")])
+def test_mode_change_never_runs_older_jobs(due, loop, before, after):
+    s = due
+    if before:
+        s.db.enter_mode(before)
+    seed_jobs(s)
+    s.acc.mode = after
+    loop(2)
+    assert jobs(s) == 0 and s.m.moves == [] and learned(s) == []
+
+
+def test_restart_in_the_same_active_mode_keeps_jobs(s):
+    s.db.enter_mode("move")
+    seed_jobs(s)
+    s.db.enter_mode("move")
+    assert jobs(s) == 3 and quarantined(s) == []
+
+
+def test_moves_seen_by_shadow_are_not_learned_later(due, loop):
+    """The stored folder must not turn into feedback after a mode change."""
+    s = due
+    s.acc.mode = "shadow"
+    to_junk = s.m.put(IN, mail(1))
+    back = s.m.put(J, mail(2))
+    s.db.enter_mode("move")
+    s.db.upsert_message("m2@example.org", J, "sender@example.org", "Example")
+
+    def user(n):
+        if n == 1:
+            s.m.name = IN
+            s.m.move([to_junk], J)
+            s.m.name = J
+            s.m.move([back], IN)
+
+    loop(2, on_cycle=user)
+    s.m.moves.clear()
+    s.acc.mode = "move"
+    loop(2)
+    assert learned(s) == [] and jobs(s) == 0 and s.m.moves == []
+
+
+def test_quarantine_is_atomic(s, monkeypatch):
+    s.db.enter_mode("move")
+    seed_jobs(s)
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("interrupted")
+
+    monkeypatch.setattr(s.db, "log_event", fail)
+    with pytest.raises(RuntimeError):
+        s.db.enter_mode("shadow")
+    assert jobs(s) == 3 and quarantined(s) == []
+
+
+def test_existing_database_gets_the_new_tables(s):
+    s.db.conn.execute("DROP TABLE account_mode")
+    s.db.conn.execute("DROP TABLE quarantined_intent")
+    f.init_db()
+    s.db.enter_mode("shadow")
+
+
+def test_accounts_do_not_share_quarantine(s):
+    s.db.enter_mode("move")
+    seed_jobs(s)
+    other = f.Db("other")
+    try:
+        other.enter_mode("shadow")
+    finally:
+        other.close()
+    assert jobs(s) == 3 and quarantined(s) == []

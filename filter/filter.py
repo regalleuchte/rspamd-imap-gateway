@@ -459,6 +459,28 @@ CREATE TABLE IF NOT EXISTS safe_mode (
     reason      TEXT NOT NULL,
     PRIMARY KEY (account, scope)
 );
+
+-- Mode of the last run per account. A different or unknown previous mode
+-- makes every stored job stale, see Db.enter_mode.
+CREATE TABLE IF NOT EXISTS account_mode (
+    account TEXT PRIMARY KEY,
+    mode    TEXT NOT NULL,
+    since   INTEGER NOT NULL
+);
+
+-- Jobs taken out of service by a mode change. Kept as a record only, nothing
+-- reads them back into pending_move or pending_learn.
+CREATE TABLE IF NOT EXISTS quarantined_intent (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    account        TEXT NOT NULL,
+    kind           TEXT NOT NULL,    -- 'move' | 'learn_spam' | 'learn_ham'
+    message_id     TEXT NOT NULL,
+    uidvalidity    INTEGER,
+    uid            INTEGER,
+    requested_at   INTEGER,
+    quarantined_at INTEGER NOT NULL,
+    reason         TEXT NOT NULL
+);
 """
 
 
@@ -614,6 +636,63 @@ class Db:
             "DELETE FROM pending_move WHERE account=? AND uidvalidity=? AND uid=?",
             (self.account, uidvalidity, uid),
         )
+
+    # ----- mode changes -----------------------------------------------------
+
+    def enter_mode(self, mode: str) -> int:
+        """Record the mode of this run and quarantine jobs from another one.
+
+        Only a restart in the same active mode keeps its jobs. Otherwise due
+        moves and learns are set aside, and the stored folders are cleared: a
+        folder seen under another mode must not look like the start of a user
+        move later. Returns the number of quarantined jobs.
+        """
+        now = int(time.time())
+        with self.tx() as conn:
+            row = conn.execute(
+                "SELECT mode FROM account_mode WHERE account=?", (self.account,)
+            ).fetchone()
+            previous = row["mode"] if row else None
+            if previous == mode and mode != "shadow":
+                return 0
+            reason = f"{previous or 'unknown'}->{mode}"
+            count = conn.execute(
+                """
+                INSERT INTO quarantined_intent(account, kind, message_id, uidvalidity,
+                                               uid, requested_at, quarantined_at, reason)
+                SELECT account, 'move', message_id, uidvalidity, uid, flag_at, ?, ?
+                  FROM pending_move WHERE account=?
+                """,
+                (now, reason, self.account),
+            ).rowcount
+            count += conn.execute(
+                """
+                INSERT INTO quarantined_intent(account, kind, message_id,
+                                               requested_at, quarantined_at, reason)
+                SELECT account, 'learn_' || pending_learn, message_id,
+                       pending_learn_at, ?, ?
+                  FROM messages WHERE account=? AND pending_learn IS NOT NULL
+                """,
+                (now, reason, self.account),
+            ).rowcount
+            conn.execute("DELETE FROM pending_move WHERE account=?", (self.account,))
+            conn.execute(
+                "UPDATE messages SET pending_learn=NULL, pending_learn_at=NULL, "
+                "current_folder='' WHERE account=?",
+                (self.account,),
+            )
+            conn.execute(
+                """
+                INSERT INTO account_mode(account, mode, since) VALUES(?,?,?)
+                ON CONFLICT(account) DO UPDATE SET
+                    since=CASE WHEN mode=excluded.mode THEN since ELSE excluded.since END,
+                    mode=excluded.mode
+                """,
+                (self.account, mode, now),
+            )
+            if previous != mode or count:
+                self.log_event("mode_change", detail=f"{reason} quarantined={count}")
+        return count
 
     # ----- scan bookmark ----------------------------------------------------
 
@@ -1890,6 +1969,10 @@ def _run_account(acc: Account, db: Db) -> None:
     if not policy.mailbox_writes:
         log.info("observation only: no mailbox changes and no training, "
                  "whatever the other settings say")
+    # Before the first connection, so no old job can run under a new mode.
+    stale = db.enter_mode(acc.mode)
+    if stale:
+        log.warning("quarantined %d job(s) from an earlier run, they will not be executed", stale)
     backoff = RECONNECT_MIN_BACKOFF
 
     while not SHUTDOWN.is_set():
