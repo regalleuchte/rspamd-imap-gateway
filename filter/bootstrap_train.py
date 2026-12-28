@@ -5,6 +5,9 @@ endpoint, and (optionally) moves trained messages to a destination folder.
 Intended for cold-start: prepare a folder with known spam (or known ham),
 run this once, then delete the folder. Never deletes messages itself.
 
+Accounts in observation mode (`shadow`) are refused before connecting, except
+with --dry-run, which only reads.
+
 Usage (inside the container):
     python bootstrap_train.py <account_name> <source_folder> <spam|ham> \\
         [--move-to FOLDER] [--limit N] [--dry-run]
@@ -13,12 +16,10 @@ Usage (inside the container):
 from __future__ import annotations
 
 import argparse
-import ssl
 import sys
 import time
 from pathlib import Path
 
-from imapclient import IMAPClient
 from imapclient.exceptions import IMAPClientError
 
 from filter import (
@@ -27,6 +28,7 @@ from filter import (
     build_folder_map,
     detect_delimiter,
     load_accounts,
+    open_client,
     parse_envelope,
     resolve_folder,
     rspamd_learn,
@@ -55,16 +57,17 @@ def main() -> int:
         print(f"unknown account: {args.account}", file=sys.stderr)
         return 2
 
-    client: IMAPClient | None = None
-    try:
-        ssl_ctx = ssl.create_default_context() if acc.ssl else None
-        client = IMAPClient(
-            acc.imap_host,
-            port=acc.imap_port,
-            ssl=acc.ssl,
-            ssl_context=ssl_ctx,
-            timeout=60,
+    if not acc.policy.learn and not args.dry_run:
+        print(
+            f"{acc.name} is in observation mode ({acc.mode}): training and moving are "
+            "refused. Use --dry-run to inspect the folder.",
+            file=sys.stderr,
         )
+        return 2
+
+    client = None
+    try:
+        client = open_client(acc, read_only=args.dry_run)
         client.login(acc.user, acc.password)
         delim = detect_delimiter(client)
         fmap = build_folder_map(acc, delim)
