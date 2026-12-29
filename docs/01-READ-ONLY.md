@@ -1,6 +1,29 @@
 # First implementation task · Make shadow mode read-only
 
-A new operator must be able to measure classification on a populated mailbox without changing its state. This is a future behavior contract. The starting revision reproduces current defects.
+A new operator must be able to measure classification on a populated mailbox without changing its state. This contract is implemented. The sections from Scope on are the original task.
+
+## Result
+
+| Layer | Where | Effect |
+| --- | --- | --- |
+| Policy | `Policy`, `Account.policy` | The mode alone decides which steps run. Shadow connects, lists folders, opens the inbox with EXAMINE, scores, idles and maintains its local database. |
+| Guard | `ReadOnlyClient`, `rspamd_learn` | Anything not on the allowlist raises `ObservationViolation` before it is sent. |
+| Old jobs | `Db.enter_mode` | Pending moves and learns from another or unknown mode go to `quarantined_intent` before the first connection. Nothing reads them back. |
+
+Evidence: [observation tests](../filter/test_observation.py), [end-to-end tests](../filter/test_observation_end_to_end.py) and [CLI tests](../filter/test_bootstrap_train.py). The end-to-end tests also check the commands that the real IMAP library sends to a loopback server.
+
+### Limits
+
+- The guarantee covers the mailbox and training requests. Scoring can still change Rspamd statistics, train the inherited neural module and cause external lookups until [M2](02-TRUSTWORTHY-SCORES.md).
+- No provider and no full IMAP server were tested. That is part of M3.
+- Retries are not added. Mail whose scan failed is usually not scored again once newer mail arrives. Count the `scan_failed` events. M4 adds durable retries.
+- After a change to an active mode, mail that shadow never scored can be scored for the first time and then handled under the new mode. Copies in the training folders are user requests and are processed.
+
+### Upgrade and rollback
+
+- The first start drops pending moves and learns of every account, also in active modes. Later restarts in the same active mode keep them.
+- Defaults changed: retention is 0 days instead of 10 and 7. `ssl: false` is rejected.
+- The database gains two tables, `account_mode` and `quarantined_intent`. Existing tables are unchanged, so an older version can open it. It ignores the new tables, and its `shadow` writes to the mailbox again. Stop the service before a rollback. If the older version ran in between, delete the rows in `account_mode` before upgrading again, which forces a new quarantine.
 
 ## Scope
 

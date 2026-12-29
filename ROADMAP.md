@@ -2,17 +2,17 @@
 
 **Goal** — Run a small, self-hosted post-delivery spam filter on Linux for existing IMAP accounts. A user should be able to inspect decisions and correct mistakes from an ordinary mail client. Support for one provider must not shape the protocol model.
 
-**Current state** — Development baseline. The inherited service still behaves as described in [BASELINE.md](docs/BASELINE.md). All milestones below are open. Check off work only when its tests and documentation are in the repository.
+**Current state** — Development baseline. M1 is done: `shadow` is read-only. Everything else still behaves as described in [BASELINE.md](docs/BASELINE.md). M2 is next. Check off work only when its tests and documentation are in the repository.
 
 **Order** — Work from top to bottom. M1 and M2 make observation safe and its scores meaningful. M3 then answers on real mail whether the approach is worth the remaining effort. Everything that changes a mailbox comes after that.
 
 ## M1 · Read-only observation
 
-- [ ] Enforce a single policy for startup, reconnect, processing, old pending work, periodic tasks and training tools.
-- [ ] Observe an inbox with no training folders using read-only selection and non-marking fetches. Disable retention by default. No automatic trash cleanup in supported operation.
-- [ ] Show unchanged remote state and zero learning requests across two cycles and a restart. Demonstrate that switching modes cannot replay shadow decisions.
+- [x] Enforce a single policy for startup, reconnect, processing, old pending work, periodic tasks and training tools.
+- [x] Observe an inbox with no training folders using read-only selection and non-marking fetches. Disable retention by default. No automatic trash cleanup in supported operation.
+- [x] Show unchanged remote state and zero learning requests across two cycles and a restart. Demonstrate that switching modes cannot replay shadow decisions.
 
-Task: [docs/01-READ-ONLY.md](docs/01-READ-ONLY.md).
+Task and evidence: [docs/01-READ-ONLY.md](docs/01-READ-ONLY.md). Retention stays available in active modes as an explicit setting.
 
 ## M2 · Trustworthy scores
 
@@ -46,7 +46,7 @@ Task: [docs/02-TRUSTWORTHY-SCORES.md](docs/02-TRUSTWORTHY-SCORES.md).
 
 ## M6 · Privacy and deployment
 
-- [ ] Minimize stored metadata and default logging. Provide verified TLS, disabled telemetry, explicit external lookup controls, and a documented local-only classification profile. Audit network traffic in that profile.
+- [ ] Minimize stored metadata and default logging. Keep verified TLS (enforced since M1). Provide disabled telemetry, explicit external lookup controls, and a documented local-only classification profile. Audit network traffic in that profile.
 - [ ] Provide portable Docker Compose for Debian and other Linux hosts, including NAS systems. Pin dependencies and images, support amd64 and arm64, verify backup and restore. Avoid mutable downloads in bootstrap scripts.
 - [ ] Report last successful sync, pending retries and scan failures per account. Test an outage while the process remains alive.
 - [ ] Decide on the inherited dashboard and Unraid files: remove, or bring up to the rules above. Before remote UI use, implement a prominent corresponding-source offer for the deployed version.

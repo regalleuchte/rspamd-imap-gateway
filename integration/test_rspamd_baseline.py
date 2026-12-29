@@ -86,7 +86,8 @@ def trained():
     outcomes = {"spam": 0, "ham": 0}
     for _ in range(230):
         for kind, words in (("spam", SPAM), ("ham", HAM)):
-            outcomes[kind] += f.rspamd_learn(mail(words, user, rng=rng), kind, user) == "learned"
+            raw = mail(words, user, rng=rng)
+            outcomes[kind] += f.rspamd_learn(raw, kind, user, policy=f.ACTIVE) == "learned"
     assert min(outcomes.values()) >= 200, outcomes
     return user, redis_keys()
 

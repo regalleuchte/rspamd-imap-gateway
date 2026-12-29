@@ -47,5 +47,12 @@ Add new entries at the end. State the reason and what it costs.
 | 2026-12-28 | Pilot in observation before state and training work | Real scores decide whether the remaining milestones are worth it. The pilot accepts known gaps such as unscored mail without Message-ID. |
 | 2026-12-28 | Pass identity as a `Deliver-To` request header | Verified with Rspamd 4.3.4 for scan and learn. Keeps message bytes original. Recheck when changing the Rspamd version. |
 | 2026-12-28 | License the fork under AGPL-3.0-only | Modified versions offered over a network must publish their source. Upstream code keeps its MIT terms. Changing the license later needs the consent of every contributor. |
+| 2026-12-28 | One `Policy` derived from the mode, plus a client and a learning call that refuse on their own | A forgotten check must fail before anything is sent. The guard is an allowlist, so new steps need a deliberate entry. A violation stops the cycle and waits for the longest backoff. |
+| 2026-12-28 | Quarantine stored jobs on every mode change and at every start in `shadow` | A job is only valid under the mode that created it. Pending jobs are dropped once on the first start after the upgrade, in active modes too. |
+| 2026-12-28 | Observation reads the inbox only | The Junk poll served learning from moves. Junk is not scored until the evaluation command in M3. |
+| 2026-12-28 | Reject `ssl: false` in every mode | The password would cross the network in plaintext. Moved forward from M6. Servers without implicit TLS are not supported. |
+| 2026-12-28 | Retention off by default, explicit opt-in in active modes | A copy keeps its old date and can be swept at once, and providers empty Trash. Removing the feature is left open. |
+
+Known deviation: `flag` and `move` still learn from moves between Inbox and Junk, against the decision above. `learn_from_moves` also controls the training folders. Both are separated in M5.
 
 Open questions for the maintainer: keep or remove the inherited dashboard and Unraid files (M6).

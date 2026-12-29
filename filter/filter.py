@@ -6,6 +6,7 @@ Hard rules enforced in this file:
     mail provider's responsibility.
   * Fail closed: on any uncertainty (rspamd unreachable, parse error,
     folder missing) keep messages in their current folder.
+  * Observation (`shadow`) reads and scores only. See Policy.
   * No autolearn from rspamd scoring. Bayes learns only from explicit
     user moves (or the Train-Spam folder).
 """
@@ -89,6 +90,30 @@ SHUTDOWN = threading.Event()
 # ---------------------------------------------------------------------------
 
 
+@dataclass(frozen=True)
+class Policy:
+    """What the service may do for one account.
+
+    Derived from the mode and nothing else, so no other setting, old job or
+    call site can widen it.
+    """
+
+    mailbox_writes: bool  # open read-write, create, subscribe, flag, move
+    learn: bool  # training requests and jobs that lead to them
+
+
+OBSERVE = Policy(mailbox_writes=False, learn=False)
+ACTIVE = Policy(mailbox_writes=True, learn=True)
+
+
+class ObservationViolation(RuntimeError):
+    """A write or training call was attempted in observation mode.
+
+    This is a bug in the caller. Deliberately not an IMAPClientError, because
+    many helpers catch that and carry on.
+    """
+
+
 @dataclass
 class Account:
     name: str
@@ -139,6 +164,11 @@ class Account:
     delimiter: str = "/"
     folder_map: dict[str, str] = field(default_factory=dict)
 
+    @property
+    def policy(self) -> Policy:
+        # Anything but a known active mode observes.
+        return ACTIVE if self.mode in ("flag", "move") else OBSERVE
+
 
 # Built-in defaults applied unless overridden in accounts.yml `defaults:` or in
 # a per-account block. Users can leave `defaults:` empty (or omit it entirely)
@@ -172,8 +202,9 @@ BUILTIN_DEFAULTS: dict[str, Any] = {
     "max_learns_per_hour": 50,
     "max_train_per_run": 100,
     "safe_mode_unseen_cap": SAFE_MODE_UNSEEN_CAP,
-    "junk_retention_days": 10,
-    "trained_retention_days": 7,
+    # 0 = off. Old mail is only moved to Trash if the operator asks for it.
+    "junk_retention_days": 0,
+    "trained_retention_days": 0,
     "learn_from_moves": True,
     # Optional. If unset (None), per-account Bayes is keyed by acc.user.
     "bayes_user": None,
@@ -292,6 +323,10 @@ def load_accounts(path: Path) -> list[Account]:
 def validate_account(acc: Account) -> None:
     if acc.mode not in VALID_MODES:
         raise SystemExit(f"{acc.name}: invalid mode {acc.mode!r}")
+    if not acc.ssl:
+        raise SystemExit(
+            f"{acc.name}: ssl must be true, the password is never sent in plaintext"
+        )
     # acc.user is the bayes_user fallback when no explicit bayes_user is
     # configured, and the value ends up in a Delivered-To header we
     # inject into the rspamd /learn body. Reject CR/LF here for the same
@@ -424,6 +459,28 @@ CREATE TABLE IF NOT EXISTS safe_mode (
     entered_at  INTEGER NOT NULL,
     reason      TEXT NOT NULL,
     PRIMARY KEY (account, scope)
+);
+
+-- Mode of the last run per account. A different or unknown previous mode
+-- makes every stored job stale, see Db.enter_mode.
+CREATE TABLE IF NOT EXISTS account_mode (
+    account TEXT PRIMARY KEY,
+    mode    TEXT NOT NULL,
+    since   INTEGER NOT NULL
+);
+
+-- Jobs taken out of service by a mode change. Kept as a record only, nothing
+-- reads them back into pending_move or pending_learn.
+CREATE TABLE IF NOT EXISTS quarantined_intent (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    account        TEXT NOT NULL,
+    kind           TEXT NOT NULL,    -- 'move' | 'learn_spam' | 'learn_ham'
+    message_id     TEXT NOT NULL,
+    uidvalidity    INTEGER,
+    uid            INTEGER,
+    requested_at   INTEGER,
+    quarantined_at INTEGER NOT NULL,
+    reason         TEXT NOT NULL
 );
 """
 
@@ -580,6 +637,63 @@ class Db:
             "DELETE FROM pending_move WHERE account=? AND uidvalidity=? AND uid=?",
             (self.account, uidvalidity, uid),
         )
+
+    # ----- mode changes -----------------------------------------------------
+
+    def enter_mode(self, mode: str) -> int:
+        """Record the mode of this run and quarantine jobs from another one.
+
+        Only a restart in the same active mode keeps its jobs. Otherwise due
+        moves and learns are set aside, and the stored folders are cleared: a
+        folder seen under another mode must not look like the start of a user
+        move later. Returns the number of quarantined jobs.
+        """
+        now = int(time.time())
+        with self.tx() as conn:
+            row = conn.execute(
+                "SELECT mode FROM account_mode WHERE account=?", (self.account,)
+            ).fetchone()
+            previous = row["mode"] if row else None
+            if previous == mode and mode != "shadow":
+                return 0
+            reason = f"{previous or 'unknown'}->{mode}"
+            count = conn.execute(
+                """
+                INSERT INTO quarantined_intent(account, kind, message_id, uidvalidity,
+                                               uid, requested_at, quarantined_at, reason)
+                SELECT account, 'move', message_id, uidvalidity, uid, flag_at, ?, ?
+                  FROM pending_move WHERE account=?
+                """,
+                (now, reason, self.account),
+            ).rowcount
+            count += conn.execute(
+                """
+                INSERT INTO quarantined_intent(account, kind, message_id,
+                                               requested_at, quarantined_at, reason)
+                SELECT account, 'learn_' || pending_learn, message_id,
+                       pending_learn_at, ?, ?
+                  FROM messages WHERE account=? AND pending_learn IS NOT NULL
+                """,
+                (now, reason, self.account),
+            ).rowcount
+            conn.execute("DELETE FROM pending_move WHERE account=?", (self.account,))
+            conn.execute(
+                "UPDATE messages SET pending_learn=NULL, pending_learn_at=NULL, "
+                "current_folder='' WHERE account=?",
+                (self.account,),
+            )
+            conn.execute(
+                """
+                INSERT INTO account_mode(account, mode, since) VALUES(?,?,?)
+                ON CONFLICT(account) DO UPDATE SET
+                    since=CASE WHEN mode=excluded.mode THEN since ELSE excluded.since END,
+                    mode=excluded.mode
+                """,
+                (self.account, mode, now),
+            )
+            if previous != mode or count:
+                self.log_event("mode_change", detail=f"{reason} quarantined={count}")
+        return count
 
     # ----- scan bookmark ----------------------------------------------------
 
@@ -773,7 +887,7 @@ def rspamd_scan(
         return None
 
 
-def rspamd_learn(raw: bytes, kind: str, user: str) -> str:
+def rspamd_learn(raw: bytes, kind: str, user: str, *, policy: Policy) -> str:
     """POST to /learnspam or /learnham; classify the controller's reply.
 
     Returns one of:
@@ -794,7 +908,12 @@ def rspamd_learn(raw: bytes, kind: str, user: str) -> str:
     rspamd's controller for classifier identity, so message-header
     injection is the only working path. Must match the recipient used at
     scan time for the data to apply on future deliveries.
+
+    `policy` is required so that no caller can forget it. Raises
+    ObservationViolation before any request if it does not allow learning.
     """
+    if not policy.learn:
+        raise ObservationViolation(f"learn{kind} refused in observation mode")
     assert kind in {"spam", "ham"}
     url = f"{RSPAMD_LEARN_URL}/learn{kind}"
     headers = {"Password": RSPAMD_PASSWORD}
@@ -821,6 +940,62 @@ def rspamd_learn(raw: bytes, kind: str, user: str) -> str:
 # ---------------------------------------------------------------------------
 # IMAP helpers
 # ---------------------------------------------------------------------------
+
+
+class ReadOnlyClient:
+    """IMAP client for observation. Refuses anything that is not listed here.
+
+    Second layer behind Policy: a forgotten call site raises before a command
+    is sent, even if the server would have rejected it.
+    """
+
+    _ALLOWED = frozenset({
+        "login", "logout", "has_capability", "list_folders", "search",
+        "idle", "idle_check", "idle_done",
+    })
+    # Items that cannot set \Seen. BODY[...] and RFC822 without PEEK do.
+    _FETCH_ITEM = re.compile(
+        r"FLAGS|INTERNALDATE|RFC822\.SIZE|BODY\.PEEK\[[^\]\r\n]*\]", re.IGNORECASE
+    )
+
+    def __init__(self, client: IMAPClient) -> None:
+        self._client = client
+
+    def __getattr__(self, name: str) -> Any:
+        if name in self._ALLOWED:
+            return getattr(self._client, name)
+        raise ObservationViolation(f"IMAP {name} refused in observation mode")
+
+    def select_folder(self, folder: str, readonly: bool = False) -> dict:
+        if not readonly:
+            raise ObservationViolation("read-write folder selection refused in observation mode")
+        return self._client.select_folder(folder, readonly=True)
+
+    def fetch(self, messages: list[int], data: Any) -> dict:
+        items = [data] if isinstance(data, (str, bytes)) else list(data)
+        for item in items:
+            text = item.decode("ascii", "replace") if isinstance(item, bytes) else str(item)
+            if not self._FETCH_ITEM.fullmatch(text):
+                raise ObservationViolation(f"IMAP fetch of {text!r} refused in observation mode")
+        return self._client.fetch(messages, items)
+
+
+def open_client(acc: Account, read_only: bool = False) -> IMAPClient | ReadOnlyClient:
+    """Connect without logging in. The only place that creates an IMAP client.
+
+    Always verified implicit TLS: host name check and system CA bundle, pinned
+    here so a future imapclient version cannot silently relax the default.
+    """
+    client = IMAPClient(
+        acc.imap_host,
+        port=acc.imap_port,
+        ssl=True,
+        ssl_context=ssl.create_default_context(),
+        timeout=60,
+    )
+    if read_only or not acc.policy.mailbox_writes:
+        return ReadOnlyClient(client)
+    return client
 
 
 def detect_delimiter(client: IMAPClient) -> str:
@@ -867,7 +1042,9 @@ def detect_special_folders(client: IMAPClient) -> dict[str, str]:
     return out
 
 
-def ensure_folders(client: IMAPClient, log: logging.Logger, fmap: dict[str, str]) -> None:
+def ensure_folders(
+    client: IMAPClient, log: logging.Logger, fmap: dict[str, str], policy: Policy
+) -> None:
     # Don't trust LIST alone: some servers return placeholders (\Noselect /
     # \NonExistent) for parents whose children we created earlier, which
     # confuses a name-only existence check. Probe with SELECT instead.
@@ -878,8 +1055,13 @@ def ensure_folders(client: IMAPClient, log: logging.Logger, fmap: dict[str, str]
     # lead to two parallel "Junk" / "Spam" hierarchies and chaos in the
     # user's mailbox (we hit this exact problem during initial setup).
     # We only auto-create the filter-specific training folders.
-    REQUIRED = ("inbox", "junk", "trash")
-    AUTO_CREATE = ("spam_train", "trained_spam", "ham_train", "trained_ham")
+    #
+    # Observation reads the inbox and nothing else, so no other folder has to
+    # exist and none is created.
+    REQUIRED: tuple[str, ...] = ("inbox", "junk", "trash")
+    AUTO_CREATE: tuple[str, ...] = ("spam_train", "trained_spam", "ham_train", "trained_ham")
+    if not policy.mailbox_writes:
+        REQUIRED, AUTO_CREATE = ("inbox",), ()
 
     missing: list[str] = []
     for key in REQUIRED:
@@ -1121,7 +1303,7 @@ def try_learn(
                 return False
     if not check_rate(db, log, "learn", acc.max_learns_per_hour):
         return False
-    outcome = rspamd_learn(raw, kind, user=acc.bayes_user or acc.user)
+    outcome = rspamd_learn(raw, kind, user=acc.bayes_user or acc.user, policy=acc.policy)
     if outcome == "error":
         log.warning("rspamd learn(%s) failed for %s", kind, msgid)
         db.log_event("learn_failed", msgid, detail=kind)
@@ -1159,7 +1341,9 @@ def scan_inbox(
     fmap: dict[str, str],
     state: "AccountState | None" = None,
 ) -> None:
-    uv = select_with_uidvalidity_check(client, db, fmap["inbox"], log)
+    uv = select_with_uidvalidity_check(
+        client, db, fmap["inbox"], log, readonly=not acc.policy.mailbox_writes
+    )
     # High-water UID bookmark: the filter never scans mail that already
     # existed when it first saw this (folder, uidvalidity). The first
     # pass per uv records the current max UID and returns without
@@ -1246,7 +1430,8 @@ def scan_inbox(
             # *seen*; gating this on `uid in unseen` would silently drop
             # the most common ham signal. prior_folder flips to inbox
             # after the upsert above, so this branch fires only once.
-            reverted = prior_folder == fmap["junk"]
+            # Observation takes no feedback and scores the message instead.
+            reverted = acc.policy.learn and prior_folder == fmap["junk"]
             if reverted:
                 if NOTJUNK_KEYWORD in flags:
                     # User intent confirmed by $NotJunk keyword skips grace.
@@ -1781,23 +1966,27 @@ def _run_account(acc: Account, db: Db) -> None:
     log = logging.getLogger(acc.name)
     threading.current_thread().name = acc.name
     state = AccountState()
+    policy = acc.policy
+    if not policy.mailbox_writes:
+        log.info("observation only: no mailbox changes and no training, "
+                 "whatever the other settings say")
+    elif acc.junk_retention_days or acc.trained_retention_days:
+        log.warning(
+            "retention is enabled (junk=%dd, trained=%dd): old mail is moved to Trash, "
+            "where the provider may delete it. A copy keeps its old date.",
+            acc.junk_retention_days, acc.trained_retention_days,
+        )
+    # Before the first connection, so no old job can run under a new mode.
+    stale = db.enter_mode(acc.mode)
+    if stale:
+        log.warning("quarantined %d job(s) from an earlier run, they will not be executed", stale)
     backoff = RECONNECT_MIN_BACKOFF
 
     while not SHUTDOWN.is_set():
-        client: IMAPClient | None = None
+        client: IMAPClient | ReadOnlyClient | None = None
         try:
             log.info("connecting to %s:%d as %s", acc.imap_host, acc.imap_port, acc.user)
-            # Pin a strict TLS context so a future imapclient version cannot
-            # silently relax the default - we want hostname verification and
-            # the system CA bundle, no exceptions.
-            ssl_ctx = ssl.create_default_context() if acc.ssl else None
-            client = IMAPClient(
-                acc.imap_host,
-                port=acc.imap_port,
-                ssl=acc.ssl,
-                ssl_context=ssl_ctx,
-                timeout=60,
-            )
+            client = open_client(acc)
             client.login(acc.user, acc.password)
             delim = detect_delimiter(client)
             acc.delimiter = delim
@@ -1827,7 +2016,7 @@ def _run_account(acc: Account, db: Db) -> None:
                             log.info("remapped %s: %s -> %s", key, cur, remapped)
                             setattr(acc, key, remapped)
             acc.folder_map = build_folder_map(acc, delim)
-            ensure_folders(client, log, acc.folder_map)
+            ensure_folders(client, log, acc.folder_map, policy)
             idle_cap = client.has_capability("IDLE")
             log.info("connected, delimiter=%r, mode=%s, IMAP IDLE=%s",
                      delim, acc.mode, "yes" if idle_cap else "no")
@@ -1843,25 +2032,29 @@ def _run_account(acc: Account, db: Db) -> None:
                 heartbeat()
                 db.prune_rate()
 
-                drain_train_spam(client, db, log, acc, acc.folder_map)
-                if SHUTDOWN.is_set():
-                    break
-                drain_train_ham(client, db, log, acc, acc.folder_map)
-                if SHUTDOWN.is_set():
-                    break
+                if policy.learn:
+                    drain_train_spam(client, db, log, acc, acc.folder_map)
+                    if SHUTDOWN.is_set():
+                        break
+                    drain_train_ham(client, db, log, acc, acc.folder_map)
+                    if SHUTDOWN.is_set():
+                        break
 
                 scan_inbox(client, db, log, acc, acc.folder_map, state)
                 if SHUTDOWN.is_set():
                     break
-                execute_due_moves(client, db, log, acc, acc.folder_map)
+                if policy.mailbox_writes:
+                    execute_due_moves(client, db, log, acc, acc.folder_map)
 
                 now = time.monotonic()
-                if now - state.last_junk_poll >= acc.junk_poll_interval:
+                # The Junk poll only serves learning from user moves.
+                if policy.learn and now - state.last_junk_poll >= acc.junk_poll_interval:
                     poll_junk(client, db, log, acc, acc.folder_map)
                     state.last_junk_poll = now
 
                 if now - state.last_retention >= acc.retention_check_interval:
-                    retention_sweep(client, db, log, acc, acc.folder_map)
+                    if policy.mailbox_writes:
+                        retention_sweep(client, db, log, acc, acc.folder_map)
                     # Keep the local DB bounded over years of uptime.
                     # `messages` rows we no longer need for revert
                     # detection get dropped once last_seen is older than
@@ -1896,7 +2089,9 @@ def _run_account(acc: Account, db: Db) -> None:
                 # does not leave the account thread blocked for up to
                 # idle_timeout (~25 min). Also keeps the IDLE chunk well under
                 # any server-side IDLE cap (RFC 2177 mentions 29 min).
-                client.select_folder(acc.folder_map["inbox"])
+                client.select_folder(
+                    acc.folder_map["inbox"], readonly=not policy.mailbox_writes
+                )
                 wait = min(acc.idle_timeout, max(30, acc.junk_poll_interval))
                 # 30s idle_chunk keeps us comfortably below the 60s socket
                 # timeout, so a hung peer is detected within one chunk and
@@ -1926,6 +2121,11 @@ def _run_account(acc: Account, db: Db) -> None:
         except (IMAPClientError, OSError) as ex:
             log.warning("connection error: %s (backoff %ds)", ex, backoff)
             db.log_event("conn_error", detail=str(ex)[:300])
+        except ObservationViolation as ex:
+            # Nothing was sent. Retrying soon would only hit the same bug.
+            log.critical("observation guard stopped a forbidden call: %s", ex)
+            db.log_event("observation_violation", detail=str(ex)[:300])
+            backoff = RECONNECT_MAX_BACKOFF
         except Exception as ex:  # noqa: BLE001 - last-resort guard
             # Use error+truncated str rather than log.exception(): the full
             # traceback can echo the IMAP password back if the underlying
