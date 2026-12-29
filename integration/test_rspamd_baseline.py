@@ -10,7 +10,6 @@ exists. Invert the assertion when fixing it. All mail is synthetic.
 
 import os
 import random
-import socket
 import subprocess
 import sys
 import tempfile
@@ -74,10 +73,28 @@ def symbols(raw, user, **headers):
     return response.json()["symbols"]
 
 
-def redis_keys():
-    with socket.create_connection(("127.0.0.1", 26379), 5) as conn:
-        conn.sendall(b"DBSIZE\r\n")
-        return int(conn.recv(64).strip().lstrip(b":"))
+def compose(*args):
+    """Output of a docker compose command for the integration services."""
+    done = subprocess.run(
+        ["docker", "compose", "-f", str(ROOT / "integration/compose.yml"), *args],
+        capture_output=True, text=True,
+    )
+    return done.stdout + done.stderr
+
+
+def redis(*args):
+    return compose("exec", "-T", "redis", "redis-cli", "--raw", *args).split()
+
+
+def tokens(user):
+    """(number of learned tokens, number of those with an expiry date)"""
+    script = """local n, e = 0, 0
+        for _, key in ipairs(redis.call('KEYS', ARGV[1])) do
+            n = n + 1
+            if redis.call('TTL', key) ~= -1 then e = e + 1 end
+        end
+        return {n, e}"""
+    return tuple(int(n) for n in redis("EVAL", script, "0", f"RS{user}_*"))
 
 
 @pytest.fixture(scope="session")
@@ -89,7 +106,7 @@ def trained():
             raw = mail(words, user, rng=rng)
             outcomes[kind] += f.rspamd_learn(raw, kind, user, policy=f.ACTIVE) == "learned"
     assert min(outcomes.values()) >= 200, outcomes
-    return user, redis_keys()
+    return user, tokens(user)[0]
 
 
 def test_greylisting_zeroes_following_mail_defect():
@@ -129,17 +146,32 @@ def test_non_ascii_recipient_is_never_scored_defect():
 
 
 def test_inherited_fuzzy_key_is_rejected_defect():
-    compose = ["docker", "compose", "-f", str(ROOT / "integration/compose.yml")]
-    done = subprocess.run(
-        [*compose, "exec", "-T", "rspamd", "rspamadm", "configtest"], capture_output=True, text=True
-    )
-    assert "bad encryption key" in done.stdout + done.stderr
+    assert "bad encryption key" in compose("exec", "-T", "rspamd", "rspamadm", "configtest")
 
 
-def test_learned_tokens_expire_within_minutes_defect(trained):
-    """expire = 0 is a zero-second TTL, not 'never'."""
-    _, before = trained
-    deadline = time.time() + 360
-    while time.time() < deadline and redis_keys() > before / 2:
-        time.sleep(10)
-    assert redis_keys() <= before / 2, (before, redis_keys())
+def test_learned_tokens_survive_cleanup(trained):
+    user, before = trained
+
+    def cycles():
+        return compose("logs", "rspamd").count("finished expiry cycle")
+
+    # The first cycle to end may have started before the training did.
+    target, deadline = cycles() + 2, time.time() + 90
+    while cycles() < target:
+        assert time.time() < deadline, "token cleanup did not run"
+        time.sleep(1)
+    assert before > 0 and tokens(user) == (before, 0)
+
+
+def test_learning_into_full_redis_is_reported_as_error():
+    """Redis refuses new data at maxmemory. That must not look like success."""
+    user = address()
+    assert f.rspamd_learn(mail(SPAM, user), "spam", user, policy=f.ACTIVE) == "learned"
+    stored = tokens(user)
+    redis("CONFIG", "SET", "maxmemory", "1mb")
+    try:
+        assert f.rspamd_learn(mail(HAM, user), "ham", user, policy=f.ACTIVE) == "error"
+    finally:
+        redis("CONFIG", "SET", "maxmemory", "0")
+    assert tokens(user) == stored
+    assert f.rspamd_learn(mail(HAM, user), "ham", user, policy=f.ACTIVE) == "learned"
