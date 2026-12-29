@@ -26,7 +26,7 @@ import threading
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from email.utils import getaddresses, parseaddr
+from email.utils import parseaddr
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -879,15 +879,17 @@ def identity_header(identity: str) -> dict[str, bytes]:
     return {"Deliver-To": identity.encode()}
 
 
-def rspamd_scan(
-    raw: bytes, recipient: str, max_score: float, user: str
-) -> float | None:
+def rspamd_scan(raw: bytes, max_score: float, user: str) -> float | None:
     """POST to /checkv2. Return numeric score or None on any error.
 
     `user` is the Bayes identity and must match the one used for training.
+
+    Sends no SMTP envelope, because after delivery it is unknown. The login or
+    the To header in its place cost regular mail points: "forged recipient" for
+    aliases and lists, "broken headers" for a login that is not an address.
     """
     try:
-        headers = {**identity_header(user), "Rcpt": user, "From": recipient}
+        headers = identity_header(user)
         resp = requests.post(RSPAMD_SCAN_URL, data=raw, headers=headers, timeout=HTTP_TIMEOUT)
         resp.raise_for_status()
         data = resp.json()
@@ -1176,18 +1178,6 @@ def _internaldate_ts(data: dict) -> int | None:
         return None
 
 
-def first_recipient(raw: bytes, fallback: str) -> str:
-    try:
-        msg = email.message_from_bytes(raw, policy=email.policy.compat32)
-        addrs = getaddresses(msg.get_all("To", []) + msg.get_all("Cc", []))
-        for _name, addr in addrs:
-            if addr:
-                return addr
-    except Exception:
-        pass
-    return fallback
-
-
 def fetch_chunked(
     client: IMAPClient, uids: list[int], items: list[bytes]
 ) -> Iterator[tuple[int, dict]]:
@@ -1458,8 +1448,7 @@ def scan_inbox(
             if uid not in unseen:
                 continue
 
-            recipient = first_recipient(raw, acc.user)
-            score = rspamd_scan(raw, recipient, acc.reject_score_above, user=acc.identity)
+            score = rspamd_scan(raw, acc.reject_score_above, user=acc.identity)
             if score is None:
                 log.warning("scan failed for %s (uid=%s) - keeping in inbox", msgid, uid)
                 db.log_event("scan_failed", msgid)

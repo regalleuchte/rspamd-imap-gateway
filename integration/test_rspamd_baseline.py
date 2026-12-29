@@ -92,7 +92,7 @@ def service_symbols(raw, identity):
 
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(f.requests, "post", record)
-        assert f.rspamd_scan(raw, identity, 100, user=identity) is not None
+        assert f.rspamd_scan(raw, 100, user=identity) is not None
     return replies[0].json()["symbols"]
 
 
@@ -125,7 +125,7 @@ def trained():
 
 def test_every_suspicious_mail_gets_its_own_score():
     user = address()
-    scores = [f.rspamd_scan(suspicious(n, user), user, 100, user=user) for n in range(4)]
+    scores = [f.rspamd_scan(suspicious(n, user), 100, user=user) for n in range(4)]
     assert min(scores) >= 4, scores
 
 
@@ -195,17 +195,31 @@ def test_deliver_to_request_header_selects_identity(trained):
     assert "BAYES_SPAM" not in symbols(alias, user, **{"Deliver-To": address()})
 
 
-def test_non_ascii_recipient_is_never_scored_defect():
-    raw = "To: m\u20acier@example.org\r\nMessage-ID: <x@example.com>\r\n\r\nHi\r\n".encode()
-    recipient = f.first_recipient(raw, "u@example.org")
-    assert f.rspamd_scan(raw, recipient, 100, "u@example.org") is None
+@pytest.mark.parametrize("headers", [
+    "To: m\u20acier@example.org\r\n", "To: \r\n", "To: undisclosed-recipients:;\r\n",
+    "To: <<>>, @, \x01\r\n", "", "Delivered-To: \r\nDelivered-To: \u20ac\r\n",
+])
+def test_no_message_header_prevents_scoring(headers):
+    raw = f"{headers}Message-ID: <x@example.com>\r\n\r\nHi\r\n".encode()
+    assert service_symbols(raw, "u@example.org")
+
+
+@pytest.mark.parametrize("identity", ["u@example.org", "user01", "family pool", "\u20ac"])
+def test_login_name_does_not_change_the_score(identity):
+    found = service_symbols(mail(HAM, "u@example.org"), identity)
+    assert not {"BROKEN_HEADERS", "FORGED_RECIPIENTS"} & set(found)
+
+
+def test_alias_and_list_mail_is_not_called_forged():
+    found = service_symbols(mail(HAM, "list@lists.example.net"), "u@example.org")
+    assert not {"FORGED_RECIPIENTS", "FORGED_SENDER", "FROM_NEQ_ENVFROM"} & set(found)
 
 
 def test_scoring_does_not_train_the_neural_module(trained):
     user, _ = trained
     for n in range(10):
         raw = suspicious(n, user).replace(b"message number", b" ".join(w.encode() for w in SPAM))
-        assert f.rspamd_scan(raw, user, 100, user=user) >= 8
+        assert f.rspamd_scan(raw, 100, user=user) >= 8
     time.sleep(1)  # vectors are stored after the reply
     assert redis("KEYS", "rn*") == []
 

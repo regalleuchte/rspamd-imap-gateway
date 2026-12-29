@@ -9,6 +9,12 @@ f, IN, RAW = base.f, base.IN, base.RAW
 s = base.s  # the shared fixture
 
 
+def test_scan_request_contains_no_invented_envelope(s):
+    s.m.put(IN)
+    s.run(f.scan_inbox)
+    assert set(s.calls[0][2]) == {"Deliver-To"}
+
+
 def load(tmp_path, *accounts, **defaults):
     fixed = {"password": "x", "imap_host": "imap.example.org"}
     entries = [{"name": f"a{n}", **fixed, **acc} for n, acc in enumerate(accounts)]
