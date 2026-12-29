@@ -109,14 +109,14 @@ def trained():
     return user, tokens(user)[0]
 
 
-def test_greylisting_zeroes_following_mail_defect():
+def test_every_suspicious_mail_gets_its_own_score():
     user = address()
     scores = [f.rspamd_scan(suspicious(n, user), user, 100, bayes_user=user) for n in range(4)]
-    assert scores[0] >= 4 and scores[1:] == [0, 0, 0], scores
+    assert min(scores) >= 4, scores
 
 
 def test_same_mail_scores_without_shared_envelope():
-    """Control: the zero scores above come from greylisting, not from the mail."""
+    """Control: the mail scores without the envelope the service sends."""
     user = address()
     for n in range(4):
         found = symbols(suspicious(n, user), user)
