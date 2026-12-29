@@ -137,7 +137,7 @@ def test_inherited_fuzzy_key_is_rejected_defect():
 
 
 def test_learned_tokens_expire_within_minutes_defect(trained):
-    """expire = 0 is a zero-second TTL, not 'never'. Slow: up to six minutes."""
+    """expire = 0 is a zero-second TTL, not 'never'."""
     _, before = trained
     deadline = time.time() + 360
     while time.time() < deadline and redis_keys() > before / 2:
