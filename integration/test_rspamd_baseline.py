@@ -145,6 +145,15 @@ def test_non_ascii_recipient_is_never_scored_defect():
     assert f.rspamd_scan(raw, recipient, 100) is None
 
 
+def test_scoring_does_not_train_the_neural_module(trained):
+    user, _ = trained
+    for n in range(10):
+        raw = suspicious(n, user).replace(b"message number", b" ".join(w.encode() for w in SPAM))
+        assert f.rspamd_scan(raw, user, 100, bayes_user=user) >= 8
+    time.sleep(1)  # vectors are stored after the reply
+    assert redis("KEYS", "rn*") == []
+
+
 def test_inherited_fuzzy_key_is_rejected_defect():
     assert "bad encryption key" in compose("exec", "-T", "rspamd", "rspamadm", "configtest")
 
