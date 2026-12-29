@@ -23,5 +23,9 @@ services:
         mkdir -p /etc/rspamd/local.d /etc/rspamd/override.d
         for f in /repo-local.d/*.conf /repo-local.d/*.inc; do cp "$$f" /etc/rspamd/local.d/; done
         cp /integration-override.d/* /etc/rspamd/override.d/
+        # strict.example poses as one of the well-known domains that the image
+        # penalizes when they fail DMARC.
+        mkdir -p /etc/rspamd/local.d/maps.d
+        echo "strict.example both:1.0" > /etc/rspamd/local.d/maps.d/dmarc_whitelist.inc.local
         chmod -R a+rX /etc/rspamd/local.d /etc/rspamd/override.d
         exec rspamd -f -u _rspamd -g _rspamd

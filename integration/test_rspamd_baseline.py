@@ -215,6 +215,45 @@ def test_alias_and_list_mail_is_not_called_forged():
     assert not {"FORGED_RECIPIENTS", "FORGED_SENDER", "FROM_NEQ_ENVFROM"} & set(found)
 
 
+# Real hop from the sender, then a hop inside the provider without a host name.
+SENDER_HOP = (
+    "Received: from mail.example.com (mail.example.com [198.51.100.7])\r\n"
+    "\tby mx.example.org (Postfix) with ESMTPS id A1; Mon, 28 Dec 2026 12:00:01 +0100\r\n"
+)
+INNER_HOP = (
+    "Received: from unknown (unknown [203.0.113.9])\r\n"
+    "\tby store.example.org (Postfix) with ESMTP id B2; Mon, 28 Dec 2026 12:00:02 +0100\r\n"
+)
+
+
+@pytest.mark.parametrize("hops", ["", SENDER_HOP, INNER_HOP + SENDER_HOP])
+def test_received_headers_do_not_stand_in_for_the_client(hops):
+    """Which hop is the sender's depends on the provider and is unknown until M3."""
+    found = service_symbols(mail(HAM, "u@example.org", extra=hops), "u@example.org")
+    client_checks = ("R_SPF", "RDNS_", "HFILTER_HELO", "HFILTER_HOSTNAME", "ASN", "AUTH_NA", "VIOLATED_DIRECT")
+    assert not [name for name in found if name.startswith(client_checks)]
+
+
+def test_dmarc_failure_without_spf_costs_nothing():
+    """DMARC passes with SPF or DKIM. SPF cannot be checked, so a failure proves nothing."""
+    raw = mail(HAM, "u@example.org").replace(b"From: sender@example.com", b"From: news@strict.example")
+    found = service_symbols(raw, "u@example.org")
+    assert found["DMARC_POLICY_REJECT"]["score"] == found["BLACKLIST_DMARC"]["score"] == 0
+
+
+def test_dmarc_success_by_signature_still_counts():
+    raw = (ROOT / "integration/signed.eml").read_bytes()
+    found = service_symbols(raw, "u@example.org")
+    assert found["R_DKIM_ALLOW"]["score"] < 0 and found["DMARC_POLICY_ALLOW"]["score"] < 0
+    changed = service_symbols(raw.replace(b"minutes", b"payment"), "u@example.org")
+    assert changed["R_DKIM_REJECT"]["score"] > 0 and "DMARC_POLICY_ALLOW" not in changed
+
+
+def test_read_receipt_request_costs_nothing():
+    raw = mail(HAM, "u@example.org", extra="Disposition-Notification-To: sender@example.com\r\n")
+    assert service_symbols(raw, "u@example.org")["HEADER_FORGED_MDN"]["score"] == 0
+
+
 def test_scoring_does_not_train_the_neural_module(trained):
     user, _ = trained
     for n in range(10):
