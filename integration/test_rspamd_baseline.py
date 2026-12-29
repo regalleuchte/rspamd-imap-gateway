@@ -82,6 +82,20 @@ def compose(*args):
     return done.stdout + done.stderr
 
 
+def service_symbols(raw, identity):
+    """Symbols of the reply to the request that the service itself sends."""
+    replies, post = [], requests.post
+
+    def record(*args, **kwargs):
+        replies.append(post(*args, **kwargs))
+        return replies[-1]
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(f.requests, "post", record)
+        assert f.rspamd_scan(raw, identity, 100, user=identity) is not None
+    return replies[0].json()["symbols"]
+
+
 def redis(*args):
     return compose("exec", "-T", "redis", "redis-cli", "--raw", *args).split()
 
@@ -111,7 +125,7 @@ def trained():
 
 def test_every_suspicious_mail_gets_its_own_score():
     user = address()
-    scores = [f.rspamd_scan(suspicious(n, user), user, 100, bayes_user=user) for n in range(4)]
+    scores = [f.rspamd_scan(suspicious(n, user), user, 100, user=user) for n in range(4)]
     assert min(scores) >= 4, scores
 
 
@@ -123,16 +137,58 @@ def test_same_mail_scores_without_shared_envelope():
         assert sum(s["score"] for s in found.values()) >= 4
 
 
-def test_existing_delivered_to_disables_trained_bayes_defect(trained):
+def test_configured_identity_beats_headers_in_the_message(trained):
     user, _ = trained
-    assert "BAYES_SPAM" in symbols(mail(SPAM, user), user)
-    assert "BAYES_HAM" in symbols(mail(HAM, user), user)
-    alias = mail(SPAM, user, extra=f"Delivered-To: {address()}\r\n")
-    assert "BAYES_SPAM" not in symbols(alias, user)
+    other = address()
+    assert "BAYES_HAM" in service_symbols(mail(HAM, user), user)
+    for to, extra in (
+        (user, ""),
+        (user, f"Delivered-To: {other}\r\n"),
+        (other, f"Delivered-To: {user}\r\nDelivered-To: {other}\r\n"),  # forwarded
+        (other, ""),  # alias or mailing list
+    ):
+        raw = mail(SPAM, to, extra=extra)
+        assert "BAYES_SPAM" in service_symbols(raw, user), (to, extra)
+        # Nor can a message choose the model of another account.
+        assert "BAYES_SPAM" not in service_symbols(raw, address()), (to, extra)
+
+
+def test_training_ignores_headers_in_the_message():
+    user, other = address(), address()
+    raw = mail(SPAM, other, extra=f"Delivered-To: {other}\r\n")
+    assert f.rspamd_learn(raw, "spam", user, policy=f.ACTIVE) == "learned"
+    assert tokens(user)[0] > 0 and tokens(other) == (0, 0)
+
+
+def test_accounts_are_isolated_and_sharing_is_explicit():
+    raw, first, second, pool = mail(SPAM, address()), address(), address(), f"pool-{uuid.uuid4().hex[:8]}"
+    assert f.rspamd_learn(raw, "spam", first, policy=f.ACTIVE) == "learned"
+    before = tokens(first)
+    assert tokens(second) == (0, 0)
+    assert f.rspamd_learn(raw, "ham", second, policy=f.ACTIVE) == "learned"
+    assert tokens(first) == before
+    # Two accounts with the same bayes_user reach the same model.
+    assert f.rspamd_learn(raw, "spam", pool, policy=f.ACTIVE) == "learned"
+    assert f.rspamd_learn(raw, "spam", pool.upper(), policy=f.ACTIVE) == "already"
+
+
+def test_earlier_training_stays_readable():
+    """Before M2 the identity was prepended to the message as Delivered-To."""
+    user = address()
+    raw = mail(SPAM, user)
+    old = requests.post(
+        f"{CONTROLLER}/learnspam", data=f"Delivered-To: {user}\r\n".encode() + raw,
+        headers={"Password": "integration-only"}, timeout=30,
+    )
+    assert old.status_code == 200
+    before = tokens(user)
+    assert before[0] > 0
+    assert f.rspamd_learn(raw, "spam", user, policy=f.ACTIVE) == "already"
+    assert tokens(user) == before
 
 
 def test_deliver_to_request_header_selects_identity(trained):
-    """Candidate fix: identity as an HTTP header, original message bytes untouched."""
+    """Control: this is the Rspamd feature that the service relies on."""
     user, _ = trained
     alias = mail(SPAM, user, extra=f"Delivered-To: {address()}\r\n")
     assert "BAYES_SPAM" in symbols(alias, user, **{"Deliver-To": user})
@@ -142,14 +198,14 @@ def test_deliver_to_request_header_selects_identity(trained):
 def test_non_ascii_recipient_is_never_scored_defect():
     raw = "To: m\u20acier@example.org\r\nMessage-ID: <x@example.com>\r\n\r\nHi\r\n".encode()
     recipient = f.first_recipient(raw, "u@example.org")
-    assert f.rspamd_scan(raw, recipient, 100) is None
+    assert f.rspamd_scan(raw, recipient, 100, "u@example.org") is None
 
 
 def test_scoring_does_not_train_the_neural_module(trained):
     user, _ = trained
     for n in range(10):
         raw = suspicious(n, user).replace(b"message number", b" ".join(w.encode() for w in SPAM))
-        assert f.rspamd_scan(raw, user, 100, bayes_user=user) >= 8
+        assert f.rspamd_scan(raw, user, 100, user=user) >= 8
     time.sleep(1)  # vectors are stored after the reply
     assert redis("KEYS", "rn*") == []
 

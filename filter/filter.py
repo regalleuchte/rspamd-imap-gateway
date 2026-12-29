@@ -155,14 +155,18 @@ class Account:
     learn_from_moves: bool
     auto_special_folders: bool
 
-    # Optional rspamd Bayes identity. If unset, falls back to acc.user so
-    # each IMAP account has its own per-recipient Bayes data. Set the same
-    # value across multiple accounts to pool their Bayes training.
+    # Optional override of the Bayes identity, see `identity`. Set the same
+    # value for several accounts to pool their training.
     bayes_user: str | None = None
 
     # Populated at runtime once IMAP delimiter is known.
     delimiter: str = "/"
     folder_map: dict[str, str] = field(default_factory=dict)
+
+    @property
+    def identity(self) -> str:
+        """Selects the Bayes model in Rspamd, for scoring and training alike."""
+        return self.bayes_user or self.user
 
     @property
     def policy(self) -> Policy:
@@ -206,7 +210,7 @@ BUILTIN_DEFAULTS: dict[str, Any] = {
     "junk_retention_days": 0,
     "trained_retention_days": 0,
     "learn_from_moves": True,
-    # Optional. If unset (None), per-account Bayes is keyed by acc.user.
+    # Optional. If unset (None), the Bayes model is keyed by acc.user.
     "bayes_user": None,
     # When True, look up junk/trash folders via RFC 6154 SPECIAL-USE flags
     # on connect and override the configured names if the server advertises
@@ -241,20 +245,6 @@ def _apply_env_overrides(defaults: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-def _clean_bayes_user(raw: Any, account_name: str) -> str | None:
-    """Validate the bayes_user override. Rejects CR/LF so the value cannot
-    be smuggled as an extra header line via the `Delivered-To:` prefix we
-    prepend to /learn{spam,ham} bodies."""
-    if not raw:
-        return None
-    s = str(raw)
-    if "\r" in s or "\n" in s:
-        raise SystemExit(
-            f"account {account_name!r}: bayes_user must not contain CR or LF"
-        )
-    return s
-
-
 def load_accounts(path: Path) -> list[Account]:
     raw = yaml.safe_load(path.read_text())
     if not isinstance(raw, dict) or "accounts" not in raw:
@@ -276,7 +266,7 @@ def load_accounts(path: Path) -> list[Account]:
         try:
             acc = Account(
                 name=merged["name"],
-                user=merged["user"],
+                user=str(merged["user"]),
                 password=merged["password"],
                 imap_host=merged["imap_host"],
                 imap_port=int(merged["imap_port"]),
@@ -306,7 +296,7 @@ def load_accounts(path: Path) -> list[Account]:
                 trained_retention_days=int(merged["trained_retention_days"]),
                 learn_from_moves=bool(merged["learn_from_moves"]),
                 auto_special_folders=bool(merged["auto_special_folders"]),
-                bayes_user=_clean_bayes_user(merged.get("bayes_user"), merged.get("name", "?")),
+                bayes_user=str(merged["bayes_user"]) if merged["bayes_user"] else None,
             )
         except KeyError as ex:
             raise SystemExit(f"account {entry.get('name')!r}: missing config key {ex.args[0]!r}") from ex
@@ -317,7 +307,25 @@ def load_accounts(path: Path) -> list[Account]:
         out.append(acc)
     if not out:
         raise SystemExit("no accounts configured")
+    _reject_accidental_sharing(out)
     return out
+
+
+def _reject_accidental_sharing(accounts: list[Account]) -> None:
+    """Accounts share a Bayes model only if each of them names it.
+
+    The same login at two providers would otherwise mix two mailboxes.
+    """
+    owners: dict[str, Account] = {}
+    for acc in accounts:
+        # Rspamd lowercases the identity.
+        other = owners.setdefault(acc.identity.casefold(), acc)
+        if other is not acc and not (other.bayes_user and acc.bayes_user):
+            raise SystemExit(
+                f"accounts {other.name!r} and {acc.name!r} would share one Bayes model. "
+                "Set a different bayes_user for one of them, or the same bayes_user "
+                "for both to share it on purpose"
+            )
 
 
 def validate_account(acc: Account) -> None:
@@ -327,17 +335,19 @@ def validate_account(acc: Account) -> None:
         raise SystemExit(
             f"{acc.name}: ssl must be true, the password is never sent in plaintext"
         )
-    # acc.user is the bayes_user fallback when no explicit bayes_user is
-    # configured, and the value ends up in a Delivered-To header we
-    # inject into the rspamd /learn body. Reject CR/LF here for the same
-    # reason _clean_bayes_user does, otherwise an operator who pastes a
-    # multi-line value into accounts.yml smuggles arbitrary headers.
     for field_name in ("user", "name"):
         val = str(getattr(acc, field_name))
         if "\r" in val or "\n" in val:
             raise SystemExit(
                 f"{acc.name}: account {field_name} must not contain CR or LF"
             )
+    # The identity travels in a request header. Rspamd strips whitespace and
+    # angle brackets, and falls back to message headers if nothing is left.
+    if acc.identity != acc.identity.strip() or re.search(r"[<>\x00-\x1f\x7f]", acc.identity):
+        raise SystemExit(
+            f"{acc.name}: user or bayes_user must not contain control characters, "
+            "angle brackets or surrounding whitespace"
+        )
     if not 1 <= acc.imap_port <= 65535:
         raise SystemExit(f"{acc.name}: imap_port out of range ({acc.imap_port})")
     if acc.min_threshold_allowed <= 0:
@@ -860,19 +870,24 @@ class Db:
 # ---------------------------------------------------------------------------
 
 
+def identity_header(identity: str) -> dict[str, bytes]:
+    """Request header that selects the Bayes model.
+
+    Rspamd prefers it over every other source, including a Delivered-To header
+    inside the message. So the message itself is sent unchanged.
+    """
+    return {"Deliver-To": identity.encode()}
+
+
 def rspamd_scan(
-    raw: bytes, recipient: str, max_score: float, bayes_user: str | None = None
+    raw: bytes, recipient: str, max_score: float, user: str
 ) -> float | None:
     """POST to /checkv2. Return numeric score or None on any error.
 
-    `bayes_user`, if given, is used as the `Rcpt` header so rspamd's
-    per-user classifier (with `users_enabled = true`) looks up Bayes data
-    under that identity instead of the message recipient. Multiple accounts
-    using the same `bayes_user` share a Bayes namespace.
+    `user` is the Bayes identity and must match the one used for training.
     """
     try:
-        rcpt = bayes_user or recipient
-        headers = {"Rcpt": rcpt, "From": recipient}
+        headers = {**identity_header(user), "Rcpt": user, "From": recipient}
         resp = requests.post(RSPAMD_SCAN_URL, data=raw, headers=headers, timeout=HTTP_TIMEOUT)
         resp.raise_for_status()
         data = resp.json()
@@ -901,13 +916,7 @@ def rspamd_learn(raw: bytes, kind: str, user: str, *, policy: Policy) -> str:
         4xx such as a wrong controller password). Transient or operator-
         fixable; the caller may retry, subject to its own cap.
 
-    `user` becomes the classifier user for per-user Bayes
-    (`users_enabled = true`) by prepending a `Delivered-To: <user>` header
-    to the message bytes before POSTing. Rspamd reads that header to pick
-    the classifier namespace. The HTTP `User` header is ignored by
-    rspamd's controller for classifier identity, so message-header
-    injection is the only working path. Must match the recipient used at
-    scan time for the data to apply on future deliveries.
+    `user` is the Bayes identity and must match the one used for scoring.
 
     `policy` is required so that no caller can forget it. Raises
     ObservationViolation before any request if it does not allow learning.
@@ -916,10 +925,9 @@ def rspamd_learn(raw: bytes, kind: str, user: str, *, policy: Policy) -> str:
         raise ObservationViolation(f"learn{kind} refused in observation mode")
     assert kind in {"spam", "ham"}
     url = f"{RSPAMD_LEARN_URL}/learn{kind}"
-    headers = {"Password": RSPAMD_PASSWORD}
-    body = f"Delivered-To: {user}\r\n".encode() + raw
+    headers = {**identity_header(user), "Password": RSPAMD_PASSWORD}
     try:
-        resp = requests.post(url, data=body, headers=headers, timeout=HTTP_TIMEOUT)
+        resp = requests.post(url, data=raw, headers=headers, timeout=HTTP_TIMEOUT)
     except requests.RequestException as ex:
         logging.getLogger("filter").warning("rspamd learn POST failed: %s", ex)
         return "error"
@@ -1303,7 +1311,7 @@ def try_learn(
                 return False
     if not check_rate(db, log, "learn", acc.max_learns_per_hour):
         return False
-    outcome = rspamd_learn(raw, kind, user=acc.bayes_user or acc.user, policy=acc.policy)
+    outcome = rspamd_learn(raw, kind, user=acc.identity, policy=acc.policy)
     if outcome == "error":
         log.warning("rspamd learn(%s) failed for %s", kind, msgid)
         db.log_event("learn_failed", msgid, detail=kind)
@@ -1451,9 +1459,7 @@ def scan_inbox(
                 continue
 
             recipient = first_recipient(raw, acc.user)
-            score = rspamd_scan(
-                raw, recipient, acc.reject_score_above, bayes_user=acc.bayes_user or acc.user
-            )
+            score = rspamd_scan(raw, recipient, acc.reject_score_above, user=acc.identity)
             if score is None:
                 log.warning("scan failed for %s (uid=%s) - keeping in inbox", msgid, uid)
                 db.log_event("scan_failed", msgid)
