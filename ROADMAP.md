@@ -2,7 +2,7 @@
 
 **Goal** — Run a small, self-hosted post-delivery spam filter on Linux for existing IMAP accounts. A user should be able to inspect decisions and correct mistakes from an ordinary mail client. Support for one provider must not shape the protocol model.
 
-**Current state** — Development baseline. M1 is done: `shadow` is read-only. Everything else still behaves as described in [BASELINE.md](docs/BASELINE.md). M2 is next. Check off work only when its tests and documentation are in the repository.
+**Current state** — Development baseline. M1 and M2 are done: `shadow` is read-only, and each score belongs to its message. Everything else still behaves as described in [BASELINE.md](docs/BASELINE.md). M3 is next. Check off work only when its tests and documentation are in the repository.
 
 **Order** — Work from top to bottom. M1 and M2 make observation safe and its scores meaningful. M3 then answers on real mail whether the approach is worth the remaining effort. Everything that changes a mailbox comes after that.
 
@@ -16,18 +16,18 @@ Task and evidence: [docs/01-READ-ONLY.md](docs/01-READ-ONLY.md). Retention stays
 
 ## M2 · Trustworthy scores
 
-- [ ] Correct the inherited Rspamd profile: no greylisting, no token expiry, no self-training, current fuzzy settings, no zero-weight blocklist rules.
-- [ ] Use the same Bayes identity for scan and learn, including aliases, forwarded mail and multiple accounts. Isolate accounts by default. Make sharing explicit. Resolve upstream [#2](https://github.com/marcelverdult/imap-spamfilter/issues/2) locally.
-- [ ] Avoid invented SMTP envelope information. Document checks that require trustworthy SMTP context. No message header may prevent scoring.
-- [ ] Every defect test in `integration/` is inverted and passes against the pinned Rspamd and Redis pair.
+- [x] Correct the inherited Rspamd profile: no greylisting, no token expiry, no self-training, current fuzzy settings, no zero-weight blocklist rules.
+- [x] Use the same Bayes identity for scan and learn, including aliases, forwarded mail and multiple accounts. Isolate accounts by default. Make sharing explicit. Resolve upstream [#2](https://github.com/marcelverdult/imap-spamfilter/issues/2) locally.
+- [x] Avoid invented SMTP envelope information. Document checks that require trustworthy SMTP context. No message header may prevent scoring.
+- [x] Every defect test in `integration/` is inverted and passes against the pinned Rspamd and Redis pair.
 
-Task: [docs/02-TRUSTWORTHY-SCORES.md](docs/02-TRUSTWORTHY-SCORES.md).
+Task and evidence: [docs/02-TRUSTWORTHY-SCORES.md](docs/02-TRUSTWORTHY-SCORES.md).
 
 ## M3 · Observation pilot
 
 - [ ] Provide a read-only evaluation command: score a bounded number of recent messages from given folders and report the score distribution per folder, without subjects or addresses.
 - [ ] Provide a minimal Compose file for this repository's own code: pinned images, no published ports, secrets outside Git and readable only by the service user.
-- [ ] The operator runs both on a disposable STRATO account first. Record capabilities, folder names, delimiter, special-use flags, `Delivered-To` behavior and proof of an unchanged mailbox. Only then may the operator choose to observe a real account.
+- [ ] The operator runs both on a disposable STRATO account first. Record capabilities, folder names, delimiter, special-use flags, `Delivered-To` behavior, which `Received` header names the real sender, and proof of an unchanged mailbox. Only then may the operator choose to observe a real account.
 - [ ] Compare provider-only and gateway-assisted results on independently labeled mail. Decide whether to continue, and with which threshold.
 
 ## M4 · Mailbox state and recovery

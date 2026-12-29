@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-"""Observed behavior of the inherited Rspamd profile with a real Rspamd and Redis.
+"""Behavior of the Rspamd profile and the service's requests with a real Rspamd and Redis.
 
 Start the services first: docker compose -f integration/compose.yml up -d --wait
 Run:                      python -m pytest -q integration
 
-Like filter/test_imap_baseline.py, tests named *_defect pass while the defect
-exists. Invert the assertion when fixing it. All mail is synthetic.
+Use fresh services for each run. If a test reproduces a defect, name it *_defect
+and invert the assertion when fixing it. All mail is synthetic.
 """
 
 import os
