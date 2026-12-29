@@ -154,8 +154,16 @@ def test_scoring_does_not_train_the_neural_module(trained):
     assert redis("KEYS", "rn*") == []
 
 
-def test_inherited_fuzzy_key_is_rejected_defect():
-    assert "bad encryption key" in compose("exec", "-T", "rspamd", "rspamadm", "configtest")
+def test_fuzzy_lookup_uses_a_valid_key():
+    assert "bad encryption key" not in compose("exec", "-T", "rspamd", "rspamadm", "configtest")
+    rules = compose("exec", "-T", "rspamd", "rspamadm", "configdump", "fuzzy_check")
+    assert rules.count("encryption_key") == 1 and "read_only = true" in rules
+
+
+def test_no_blocklist_rule_without_weight():
+    config = compose("exec", "-T", "rspamd", "rspamadm", "configdump", "rbl")
+    assert "SPAMHAUS_SBL" in config  # the image's own weighted rules
+    assert not [name for name in ("RBL_SPAMHAUS_ZEN", "RBL_ABUSIX", "RBL_SPAMCOP") if name in config]
 
 
 def test_learned_tokens_survive_cleanup(trained):
