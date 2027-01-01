@@ -16,6 +16,7 @@ from __future__ import annotations
 import email
 import email.policy
 import logging
+import math
 import os
 import re
 import signal
@@ -879,29 +880,50 @@ def identity_header(identity: str) -> dict[str, bytes]:
     return {"Deliver-To": identity.encode()}
 
 
-def rspamd_scan(raw: bytes, max_score: float, user: str) -> float | None:
-    """POST to /checkv2. Return numeric score or None on any error.
+def _number(value: Any) -> float | None:
+    """The value as a finite float. None for anything else, including booleans."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        return None
+    return float(value)
+
+
+def rspamd_check(raw: bytes, user: str) -> tuple[float, dict[str, float]] | None:
+    """POST to /checkv2. Return the score and the points per symbol, or None on any error.
 
     `user` is the Bayes identity and must match the one used for training.
+
+    Symbol details are dropped, because they can contain addresses and domains.
 
     Sends no SMTP envelope, because after delivery it is unknown. The login or
     the To header in its place cost regular mail points: "forged recipient" for
     aliases and lists, "broken headers" for a login that is not an address.
     """
     try:
-        headers = identity_header(user)
-        resp = requests.post(RSPAMD_SCAN_URL, data=raw, headers=headers, timeout=HTTP_TIMEOUT)
+        resp = requests.post(
+            RSPAMD_SCAN_URL, data=raw, headers=identity_header(user), timeout=HTTP_TIMEOUT
+        )
         resp.raise_for_status()
         data = resp.json()
-        score = data.get("score")
-        if not isinstance(score, (int, float)):
-            return None
-        score = float(score)
-        if score < -max_score or score > max_score:
-            return None
-        return score
     except (requests.RequestException, ValueError):
         return None
+    score = _number(data.get("score")) if isinstance(data, dict) else None
+    if score is None:
+        return None
+    found = data.get("symbols")
+    symbols = {}
+    for name, entry in found.items() if isinstance(found, dict) else ():
+        points = _number(entry.get("score")) if isinstance(entry, dict) else None
+        if points is not None:
+            symbols[str(name)] = points
+    return score, symbols
+
+
+def rspamd_scan(raw: bytes, max_score: float, user: str) -> float | None:
+    """Score for the service. None on any error or beyond +/- max_score."""
+    result = rspamd_check(raw, user)
+    if result is None or abs(result[0]) > max_score:
+        return None
+    return result[0]
 
 
 def rspamd_learn(raw: bytes, kind: str, user: str, *, policy: Policy) -> str:
