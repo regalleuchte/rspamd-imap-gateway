@@ -2,7 +2,7 @@
 
 A self-hosted filter that checks mail **after delivery**. It reads messages from an existing IMAP mailbox, asks a local [Rspamd](https://rspamd.com/) instance for a score, and can move suspicious mail into a server-side folder. You keep your provider, clients and MX records. A notification can arrive before a message is filtered.
 
-**Development baseline · unsuitable for live mailboxes.** The default `shadow` mode now only reads the inbox and scores new mail. It cannot change the mailbox or request training. Each score now belongs to its message, but detection quality on real mail is untested. The next milestone measures it on a disposable account. Work with synthetic messages until then.
+**Development baseline · unsuitable for live mailboxes.** The default `shadow` mode now only reads the inbox and scores new mail. It cannot change the mailbox or request training. Each score now belongs to its message, but detection quality on real mail is untested. The [observation pilot](docs/03-OBSERVATION-PILOT.md) measures it. Until its result is known, use exported mail or a disposable account.
 
 This independent community fork starts at [marcelverdult/imap-spamfilter @ 74e5955](https://github.com/marcelverdult/imap-spamfilter/tree/74e5955cb6e4c5ede8279baca88bddc5e2c02f65). It has no affiliation with the Rspamd project. The upstream tag `v1.0.0` predates this fork.
 
@@ -26,12 +26,13 @@ The tests in `filter/` include characterization tests of inherited behavior and 
 | [Roadmap](ROADMAP.md) | Pick a milestone and check its acceptance criteria. |
 | [Read-only mode](docs/01-READ-ONLY.md) | See what observation guarantees, its limits and how to upgrade or roll back. |
 | [Trustworthy scores](docs/02-TRUSTWORTHY-SCORES.md) | See what a score contains, which lookups leave the host and how to upgrade or roll back. |
+| [Observation pilot](docs/03-OBSERVATION-PILOT.md) | Score your own mail without changing it, and see what the result means. |
 | [Architecture](docs/ARCHITECTURE.md) | Understand mailbox state, trust boundaries and the proposed feedback policy. |
 | [Contributing](CONTRIBUTING.md) | Prepare a focused change and report tests. |
 
 ## Deployment status
 
-The previous image publishing workflow has been removed. The historical Compose example points to upstream images. The inherited Unraid installer downloads upstream configuration. Neither installs this fork. No release images or provider certifications are available yet. Do not run the inherited bootstrap or attach a production account.
+The previous image publishing workflow has been removed. The historical Compose example points to upstream images. The inherited Unraid installer downloads upstream configuration. Neither installs this fork. [compose.yml](compose.yml) builds and runs this fork for the observation pilot only. No release images or provider certifications are available yet. Do not run the inherited bootstrap or attach a production account.
 
 ## Licensing
 

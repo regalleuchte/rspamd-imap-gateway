@@ -1,0 +1,147 @@
+# Third implementation task · Observation pilot
+
+The pilot measures on real mail whether the approach is worth the remaining milestones, and with which threshold. It reads and scores. It never trains, moves or marks anything.
+
+The tools are ready and tested with synthetic mail. The runs below belong to the operator. Results are recorded at the end of this document.
+
+## What runs
+
+[compose.yml](../compose.yml) starts this repository's own code. No port is published and no image is a moving target.
+
+| Service | Purpose | Can reach |
+| --- | --- | --- |
+| `rspamd`, `redis`, `unbound` | Scoring, started with `up` | Rspamd: internet. Redis: Rspamd only. |
+| `evaluate` | Scores exported `.eml` files. Sees no credentials. | Rspamd only |
+| `account` | Scores or inspects IMAP folders once | IMAP server, Rspamd |
+| `gateway` | Watches the inbox in `shadow` mode | IMAP server, Rspamd |
+
+Accounts in `flag` or `move` mode are refused. The controller of Rspamd is off. Rspamd stores no history and logs errors only, because both would contain subjects, addresses or link domains.
+
+## Prepare
+
+1. Install Docker with Compose. Linux and macOS, amd64 and arm64.
+2. Build and start the scoring services:
+
+   ```sh
+   docker compose build
+   docker compose up -d --wait
+   ```
+
+   Repeat both after every update of the repository.
+
+Settings are optional and listed in [.env.example](../.env.example).
+
+**DNS.** By default `unbound` asks the resolver of the host. Many blocklists refuse large public resolvers. The report then names the refused lists. If the network allows outgoing DNS to any server, set `DNS_MODE=recursive`. If `unbound` becomes unhealthy in this mode, the network blocks it. Recursive mode was only tested in a network that blocks it, where it failed as described.
+
+## Run 1 · Exported mail
+
+1. Export a single message as `.eml` first and check that it is scored.
+2. Sort exported mail into folders outside this repository. Use the same names, so that the report stays readable:
+
+   | Folder | Content |
+   | --- | --- |
+   | `ham` | At least 500 wanted messages, including newsletters and invoices |
+   | `spam-caught` | Spam that the provider sorted out |
+   | `spam-missed` | Spam that arrived in the inbox |
+
+   If nobody knows which spam the provider caught, use one folder `spam`. The comparison with the provider is then not possible.
+3. Score them. The folder is mounted read-only:
+
+   ```sh
+   MAIL_DIR=~/mail-export docker compose run --rm evaluate --limit 1000 ham spam-caught spam-missed
+   ```
+
+On Linux user 99 in the container must be able to read the files.
+
+## Run 2 · Disposable account
+
+1. Copy [accounts.yml.example](../accounts.yml.example) to `secrets/accounts.yml` and enter the account. Only user 99 may read the file. Group 100 gets no access, because on Debian it contains ordinary users:
+
+   ```sh
+   mkdir -p -m 700 secrets
+   cp accounts.yml.example secrets/accounts.yml
+   # edit secrets/accounts.yml, then on Linux:
+   sudo chown 99:0 secrets/accounts.yml
+   chmod 400 secrets/accounts.yml      # on Linux with sudo
+   ```
+
+2. Send a few harmless messages to the account from another provider. Leave some unread.
+3. Take the inventory. `--provider-domain` is the domain of the server named after `by` in the first `Received` line of a message:
+
+   ```sh
+   docker compose run --rm account inspect NAME --show-names --provider-domain DOMAIN
+   ```
+
+4. Start observing and wait a few minutes. The second command counts what happened, `scan` stands for a scored message:
+
+   ```sh
+   docker compose --profile observe up -d
+   docker compose exec gateway python -c "import sqlite3; print(*sqlite3.connect('/state/spamfilter.db').execute('SELECT event, COUNT(*) FROM events GROUP BY event'), sep='\n')"
+   ```
+
+   Mail that was there before the start is not scored.
+
+5. Repeat the inventory. Without new mail every fingerprint must be the same.
+6. Send another message, wait until `scan` has gone up by one, and check in a mail client that it is still unread in the inbox.
+7. Score the inbox: `docker compose run --rm account account NAME INBOX`
+
+## Run 3 · Real account
+
+Only after run 2 went well, and only if the operator wants to. Use the same commands. Leave out `--show-names` if the output will be shared.
+
+## Read the report
+
+- **Threshold table.** In `ham` every hit is a false alarm. In the spam folders every hit is a detection.
+- **DATE_IN_PAST** is left out of all scores, because old mail would get a point that it did not have on arrival.
+- **Refused or failed lookups** mean that scores are too low.
+- **R_DKIM_REJECT** in most messages means that the export changed them.
+- `--outliers 5` also lists date, score and symbols of the lowest and highest scores. Use it to find a message in the mail client.
+- At most 1,000 messages per folder are scored, 200 by default. IMAP folders supply the newest, file folders a fixed random sample. Messages above 5 MiB are skipped and counted.
+- Exit code 0 means complete, 1 that something was not scored, 2 wrong usage and 3 that the run stopped. Only the type of an error is shown. `gaierror` stands for an unknown host name, `LoginError` for a rejected login.
+
+The output contains no subjects, addresses or file names. Folder names appear as typed.
+
+## Decide
+
+These limits were set before the first measurement.
+
+| Result | Consequence |
+| --- | --- |
+| A threshold with at most 1 false alarm in 500 wanted messages detects at least 50% of the missed spam | Continue with M4 |
+| Same limit, 20% to 50% | Collect spam first and measure with a trained model |
+| Same limit, below 20% | Reconsider the project |
+
+With a single `spam` folder the share of all spam counts.
+
+## Limits
+
+- **Small sample.** With 100 spam messages the detection rate is accurate to about 10 percentage points. No false alarm in 500 messages means a true rate below 0.6% with 95% confidence.
+- **Time.** Blocklists know today's spam. Links in old messages may be listed by now or no longer. Fresh mail can score differently.
+- **No training and no client address.** Bayes needs 200 learned messages per class. SPF and blocklists for the sender's server do not run, see [M2](02-TRUSTWORTHY-SCORES.md#checks-without-smtp-context). The pilot shows a lower bound.
+- **Transferred data.** The [external lookups](02-TRUSTWORTHY-SCORES.md#external-lookups) also apply to exported mail. They reveal hashes, domains and IP addresses to others.
+- **Stored data.** `gateway` keeps sender, subject and score of observed mail in the volume `state`. Its log names the message ID of failed scans and also the subject of suspicious mail, so do not share it unchecked. `evaluate` and `account` store nothing.
+
+## Stop and remove
+
+```sh
+docker compose --profile observe stop gateway   # stop observing
+docker compose --profile '*' down -v            # remove everything including the database
+```
+
+Delete the exported mail and `secrets/accounts.yml` if they are no longer needed. There is nothing to undo in the mailbox.
+
+## Tests
+
+`python -m pytest -q deploy` starts the services as a separate project and checks the table above, DNS after a replaced resolver, and that a marker in a message appears in no log, volume or Redis key. It needs internet access. [Evaluation](../filter/test_evaluate.py) and [inventory](../filter/test_inspect.py) have unit tests, including the commands on the wire.
+
+## Results
+
+Not measured yet. Record versions, sample sizes and the two tables, without personal data.
+
+| Question about the provider | Answer |
+| --- | --- |
+| Capabilities, delimiter, special-use flags | |
+| Name of the spam folder | |
+| `Delivered-To` compared with the login | |
+| `Received` header that names the real sender | |
+| Fingerprints before and after observation | |
