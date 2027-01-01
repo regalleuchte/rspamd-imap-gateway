@@ -247,7 +247,13 @@ def _apply_env_overrides(defaults: dict[str, Any]) -> dict[str, Any]:
 
 
 def load_accounts(path: Path) -> list[Account]:
-    raw = yaml.safe_load(path.read_text())
+    try:
+        raw = yaml.safe_load(path.read_text())
+    except yaml.YAMLError as ex:
+        # The parser quotes the faulty line, which can be the one with the password.
+        mark = getattr(ex, "problem_mark", None)
+        where = f" near line {mark.line + 1}" if mark else ""
+        raise SystemExit(f"{path}: not valid YAML{where}") from None
     if not isinstance(raw, dict) or "accounts" not in raw:
         raise SystemExit(f"{path}: missing 'accounts' key")
     # Built-ins, then user defaults, then env overrides.

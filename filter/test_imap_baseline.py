@@ -115,6 +115,8 @@ class Mail:
                 continue
             data, flags, _ = self.box[self.name][uid]
             out[uid] = {b"FLAGS": flags}
+            if b"RFC822.SIZE" in fields:
+                out[uid][b"RFC822.SIZE"] = len(data)
             if b"BODY.PEEK[]" in fields:
                 self.bodies.append((self.name, uid))
                 out[uid][b"BODY[]"] = data
