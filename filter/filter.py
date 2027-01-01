@@ -988,7 +988,7 @@ class ReadOnlyClient:
     """
 
     _ALLOWED = frozenset({
-        "login", "logout", "has_capability", "list_folders", "search",
+        "login", "logout", "capabilities", "has_capability", "list_folders", "search",
         "idle", "idle_check", "idle_done",
     })
     # Items that cannot set \Seen. BODY[...] and RFC822 without PEEK do.

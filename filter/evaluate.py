@@ -3,17 +3,27 @@
 
     python evaluate.py files DIR [DIR ...]
     python evaluate.py account NAME FOLDER [FOLDER ...]
+    python evaluate.py inspect NAME
 
 `files` reads exported *.eml files and needs no account. `account` opens the
 folders read-only, whatever the mode of the account is.
 
-The report never contains subjects, addresses, domains, file names or symbol
-details. Folders appear as given on the command line.
+`inspect` scores nothing. It shows capabilities, folders and how the provider
+writes delivery headers. Equal fingerprints before and after a run prove that
+the messages and flags of a folder are unchanged.
+
+The output never contains subjects, addresses, file names or symbol details.
+Folders appear as given on the command line. `inspect` names only folders with
+a special use and hosts of the provider domain.
 """
 
 from __future__ import annotations
 
 import argparse
+import email
+import email.policy
+import hashlib
+import ipaddress
 import os
 import random
 import re
@@ -24,7 +34,7 @@ from collections import Counter
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import datetime
-from email.utils import parsedate_to_datetime
+from email.utils import parseaddr, parsedate_to_datetime
 from pathlib import Path
 
 from imapclient.exceptions import IMAPClientAbortError, IMAPClientError
@@ -35,6 +45,7 @@ from filter import (
     Account,
     ReadOnlyClient,
     detect_delimiter,
+    fetch_chunked,
     load_accounts,
     open_client,
     resolve_folder,
@@ -51,6 +62,11 @@ GIVE_UP_AFTER = 5
 FILE_IDENTITY = "evaluation"
 # Old mail is old, that says nothing about spam. On arrival this was not there.
 AGE_SYMBOL = "DATE_IN_PAST"
+
+# RFC 6154
+SPECIAL_USE = {"\\all", "\\archive", "\\drafts", "\\flagged", "\\junk", "\\sent", "\\trash"}
+MAX_HOPS = 6
+DELIVERY_HEADERS = ("Return-Path", "Authentication-Results", "Received-SPF", "ARC-Authentication-Results")
 
 
 class RspamdUnavailable(Exception):
@@ -226,6 +242,146 @@ def evaluate_account(acc: Account, names: list[str], limit: int) -> tuple[list[F
     return folders, complete
 
 
+# ----- inventory ------------------------------------------------------------
+
+
+def text(value: bytes | str) -> str:
+    return value.decode("utf-8", "replace") if isinstance(value, bytes) else str(value)
+
+
+def fingerprint(client: ReadOnlyClient, uids: list[int]) -> str:
+    """Digest of all UIDs with their flags. \\Recent belongs to the session, not the mail."""
+    digest = hashlib.sha256()
+    for uid, data in sorted(fetch_chunked(client, uids, [b"FLAGS"]), key=lambda item: item[0]):
+        flags = sorted({text(flag) for flag in data.get(b"FLAGS", ())} - {"\\Recent"})
+        digest.update(f"{uid} {' '.join(flags)}\n".encode())
+    return digest.hexdigest()[:16]
+
+
+def inspect_folders(client: ReadOnlyClient, show_names: bool) -> bool:
+    complete = True
+    rows = [["folder", "use", "messages", "uidvalidity", "uidnext", "fingerprint"]]
+    for number, (flags, _, name) in enumerate(client.list_folders(), 1):
+        flags = {text(flag).lower() for flag in flags or ()}
+        if flags & {"\\noselect", "\\nonexistent"}:
+            continue
+        name, use = text(name), " ".join(sorted(flags & SPECIAL_USE)).title()
+        label = name if show_names or use or name.upper() == "INBOX" else f"folder-{number}"
+        try:
+            info = client.select_folder(name, readonly=True)
+            uids = sorted(client.search(["ALL"]))
+            rows.append([label, use or "-", str(len(uids)), str(info.get(b"UIDVALIDITY", "-")),
+                         str(info.get(b"UIDNEXT", "-")), fingerprint(client, uids)])
+        except IMAPClientAbortError:
+            raise
+        except IMAPClientError as ex:
+            note(f"{label}: cannot be read ({type(ex).__name__})")
+            complete = False
+    table(rows)
+    return complete
+
+
+@dataclass(frozen=True)
+class Provider:
+    domains: tuple[str, ...]
+
+    def names(self, host: str | None) -> str | None:
+        """The host name if it belongs to the provider."""
+        host = (host or "").strip("[]();,").rstrip(".").lower()
+        if re.fullmatch(r"[a-z0-9._-]+", host) and any(host == d or host.endswith("." + d) for d in self.domains):
+            return host
+        return None
+
+
+def address_kind(value: str) -> str:
+    match = re.search(r"\[(?:IPv6:)?([0-9A-Fa-f:.]+)\]", value)
+    try:
+        address = ipaddress.ip_address(match[1]) if match else None
+    except ValueError:
+        address = None
+    # Not is_global: documentation ranges stand for public addresses in tests.
+    if address is None:
+        return "no address"
+    return "private" if any(address in net for net in PRIVATE if net.version == address.version) else "public"
+
+
+PRIVATE = [ipaddress.ip_network(net) for net in (
+    "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16",
+    "fc00::/7", "fe80::/10", "::1/128",
+)]
+
+
+def received_chain(values: list[str], provider: Provider) -> tuple[str, ...]:
+    """Hops from the newest down to the one where the provider took over the message.
+
+    Everything below was written by others and is left out.
+    """
+    hops = []
+    for value in values[:MAX_HOPS]:
+        value = " ".join(value.split(";")[0].split())
+        source, _, rest = value.partition(" by ")
+        source = source.removeprefix("from ")
+        writer = provider.names(rest.split(" ")[0])
+        protocol = re.search(r" with ([A-Z]{4,10})\b", " " + rest)
+        origin, kind = provider.names(source.split(" ")[0]), address_kind(source)
+        hop = f"from {origin or 'other host'} [{kind}] by {writer or 'other host'}"
+        if protocol and protocol[1] in ("SMTP", "ESMTP", "ESMTPS", "ESMTPA", "ESMTPSA", "LMTP", "LMTPS", "LMTPA"):
+            hop += f" with {protocol[1]}"
+        if writer and not origin and kind == "public":
+            return (*hops, hop + "  <- sender")
+        hops.append(hop)
+    return (*hops, "no border found")
+
+
+def address_relation(value: str, login: str) -> str:
+    address = (parseaddr(value)[1] or value).strip("<> ").casefold()
+    if address == login.casefold():
+        return "login"
+    return "same domain" if address.partition("@")[2] == login.casefold().partition("@")[2] else "other domain"
+
+
+def inspect_headers(client: ReadOnlyClient, acc: Account, provider: Provider, prefix: str, sample: int) -> None:
+    client.select_folder(resolve_folder(acc.inbox, detect_delimiter(client)), readonly=True)
+    uids = sorted(client.search(["ALL"]))[-sample:]
+    chains, relations, names = Counter(), Counter(), Counter()
+    for _, data in fetch_chunked(client, uids, [b"BODY.PEEK[HEADER]"]):
+        header = email.message_from_bytes(data.get(b"BODY[HEADER]") or b"", policy=email.policy.compat32)
+        chains[received_chain([str(v) for v in header.get_all("Received", [])], provider)] += 1
+        # Only the newest. Older ones stem from a forwarding server.
+        delivered = header.get("Delivered-To")
+        relations["missing" if delivered is None else address_relation(str(delivered), acc.user)] += 1
+        names.update({
+            symbol_name(name.replace("-", "_")).replace("_", "-") for name in header.keys()
+            if name.lower() in map(str.lower, DELIVERY_HEADERS)
+            or (prefix and name.lower().startswith(prefix.lower()))
+        })
+    total = sum(chains.values())
+    print(f"Delivery headers of the newest {total} messages in the inbox\n")
+    order = ("login", "same domain", "other domain", "missing")
+    print("Delivered-To: " + (", ".join(f"{kind} {relations[kind]}" for kind in order if relations[kind]) or "-") + "\n")
+    if names:
+        table([["header", "messages"], *([name, str(n)] for name, n in sorted(names.items()))])
+    for chain, n in chains.most_common():
+        print(f"Received, newest first, {n} of {total} messages")
+        for number, hop in enumerate(chain, 1):
+            print(f"  {number}  {hop}" if hop != "no border found" else f"  {hop}")
+        print()
+
+
+def inspect_account(acc: Account, args: argparse.Namespace) -> bool:
+    client = None
+    try:
+        client = connect(acc)
+        print("capabilities: " + " ".join(sorted(map(text, client.capabilities()))))
+        print(f"delimiter: {detect_delimiter(client)}\n")
+        complete = inspect_folders(client, args.show_names)
+        provider = Provider(tuple(d.strip(".").lower() for d in args.provider_domain))
+        inspect_headers(client, acc, provider, args.header_prefix, args.sample)
+        return complete
+    finally:
+        disconnect(client)
+
+
 # ----- report ---------------------------------------------------------------
 
 
@@ -332,6 +488,13 @@ def parse(argv: list[str] | None) -> argparse.Namespace:
     files.add_argument("directory", nargs="+")
     account = commands.add_parser("account", parents=[scoring, login], help="score IMAP folders")
     account.add_argument("folder", nargs="+")
+    look = commands.add_parser("inspect", parents=[login], help="describe the account, score nothing")
+    look.add_argument("--show-names", action="store_true", help="name every folder")
+    look.add_argument("--provider-domain", action="append", default=[], metavar="DOMAIN",
+                      help="show host names of this domain in Received headers, repeatable")
+    look.add_argument("--header-prefix", default="", metavar="PREFIX",
+                      help="also count headers whose name starts like this")
+    look.add_argument("--sample", type=message_limit, default=20, help="messages to read headers from (default 20)")
     return parser.parse_args(argv)
 
 
@@ -343,6 +506,8 @@ def run(args: argparse.Namespace) -> int:
         if acc is None:
             note("unknown account")
             return 2
+        if args.command == "inspect":
+            return 0 if inspect_account(acc, args) else 1
         folders, complete = evaluate_account(acc, args.folder, args.limit)
     if folders:
         report(folders, max(0, args.outliers))

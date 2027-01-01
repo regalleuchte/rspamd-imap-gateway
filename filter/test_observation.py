@@ -185,7 +185,7 @@ def test_violation_is_recorded_and_backs_off(s, loop, monkeypatch):
 
 ALLOWED = {
     "login", "logout", "has_capability", "list_folders", "select_folder",
-    "search", "fetch", "idle", "idle_check", "idle_done",
+    "search", "fetch", "idle", "idle_check", "idle_done", "capabilities",
 }
 
 
