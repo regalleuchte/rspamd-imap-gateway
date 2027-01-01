@@ -14,7 +14,7 @@ Evidence: [observation tests](../filter/test_observation.py), [end-to-end tests]
 
 ### Limits
 
-- The guarantee covers the mailbox and training requests. Scoring can still change Rspamd statistics, train the inherited neural module and cause external lookups until [M2](02-TRUSTWORTHY-SCORES.md).
+- The guarantee covers the mailbox and training requests. Scoring still updates Rspamd's own statistics and history and causes [external lookups](02-TRUSTWORTHY-SCORES.md#external-lookups). It no longer trains any model.
 - No provider and no full IMAP server were tested. That is part of M3.
 - Retries are not added. Mail whose scan failed is usually not scored again once newer mail arrives. Count the `scan_failed` events. M4 adds durable retries.
 - After a change to an active mode, mail that shadow never scored can be scored for the first time and then handled under the new mode. Copies in the training folders are user requests and are processed.

@@ -52,6 +52,11 @@ Add new entries at the end. State the reason and what it costs.
 | 2026-12-28 | Observation reads the inbox only | The Junk poll served learning from moves. Junk is not scored until the evaluation command in M3. |
 | 2026-12-28 | Reject `ssl: false` in every mode | The password would cross the network in plaintext. Moved forward from M6. Servers without implicit TLS are not supported. |
 | 2026-12-28 | Retention off by default, explicit opt-in in active modes | A copy keeps its old date and can be swept at once, and providers empty Trash. Removing the feature is left open. |
+| 2026-12-29 | Send no SMTP envelope, only the identity | Login and `To` header are not the envelope. As substitutes they cost regular mail up to 8 points. Checks for forged senders and recipients no longer run. |
+| 2026-12-29 | Ignore the client address in `Received` headers until M3 | The top header can name a server inside the provider. Costs SPF and blocklists for the client address. DMARC failures give no points, because they cannot be told from a missing SPF result. |
+| 2026-12-29 | Refuse to start if accounts would share a Bayes model by accident | The same login at two providers mixed two mailboxes. Sharing needs the same `bayes_user` on every account involved. |
+| 2026-12-29 | Keep the fuzzy lookup of the image switched on | It recognizes known bulk mail before Bayes is trained. Hashes of message parts go to rspamd.com. The off switch is documented, a local-only profile follows in M6. |
+| 2026-12-29 | Keep learned tokens without expiry | Feedback is rare and explicit. Redis grows with every trained message and refuses new training at its memory limit. |
 
 Known deviation: `flag` and `move` still learn from moves between Inbox and Junk, against the decision above. `learn_from_moves` also controls the training folders. Both are separated in M5.
 

@@ -47,7 +47,7 @@ python3 -m venv .venv
 .venv/bin/python -m pip install -r requirements-dev.txt
 .venv/bin/python -m pytest -q filter
 
-# Real Rspamd and Redis with synthetic mail. Needs Docker, takes up to six minutes.
+# Real Rspamd and Redis with synthetic mail. Needs Docker, takes under a minute.
 docker compose -f integration/compose.yml up -d --wait
 .venv/bin/python -m pytest -q integration
 docker compose -f integration/compose.yml down -v
@@ -73,6 +73,8 @@ docker compose -f integration/compose.yml down -v
 - An IMAP copy keeps its old internal date, so age-based cleanup can hit it at once.
 - Rspamd picks the per-user identity from the `Deliver-To` request header first. A `Delivered-To` header inside the message beats `Rcpt`.
 - Rspamd greylists by default. Without SMTP context, mail to the same recipient shares one key and scores zero after the first suspicious message.
+- Without a client address Rspamd uses the top `Received` header. A `Rcpt` that is not an address costs 8 points.
+- A file missing from `rspamd/local.d/` means the default of the image, not off. Greylisting and the neural module are on by default.
 - In the Bayes classifier `expire = 0` deletes tokens. `-1` keeps them.
 - Bayes stays silent below 200 learned messages per class.
 

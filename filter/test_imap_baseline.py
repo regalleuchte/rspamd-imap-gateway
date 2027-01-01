@@ -222,16 +222,15 @@ def test_declined_spam_blocks_explicit_ham_issue_4(s):
     assert s.m.moves[-1] == (s.acc.ham_train, s.acc.trained_ham)
 
 
-def test_different_identity_inputs_issue_2(s):
+def test_same_identity_inputs_issue_2(s):
     s.acc.bayes_user = "pool@example.org"
     s.m.put(IN)
     s.run(f.scan_inbox)
     s.m.put(s.acc.ham_train)
     s.run(f.drain_train_ham)
     scan, learn = s.calls
-    assert scan[2]["Rcpt"] == s.acc.bayes_user and scan[1] == RAW
-    assert scan[2]["From"] == "u@example.com"
-    assert learn[1].startswith(b"Delivered-To: pool@example.org\r\n" + RAW)
+    assert scan[2]["Deliver-To"] == learn[2]["Deliver-To"] == b"pool@example.org"
+    assert scan[1] == learn[1] == RAW
 
 
 def test_already_read_and_missing_id_not_scored(s):

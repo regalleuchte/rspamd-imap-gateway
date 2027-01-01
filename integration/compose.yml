@@ -13,14 +13,19 @@ services:
     ports: ["127.0.0.1:21333:11333", "127.0.0.1:21334:11334"]
     volumes:
       - ../rspamd/local.d:/repo-local.d:ro
-      - ./rspamd:/integration-local.d:ro
-    # Repository settings first, then the test-only connection settings.
+      - ./rspamd:/integration-override.d:ro
+    # The repository's files go to local.d unchanged. Test-only settings go to
+    # override.d, which wins per setting, so they never hide a repository file.
     user: root
     entrypoint: ["/bin/sh", "-c"]
     command:
       - |
-        mkdir -p /etc/rspamd/local.d
+        mkdir -p /etc/rspamd/local.d /etc/rspamd/override.d
         for f in /repo-local.d/*.conf /repo-local.d/*.inc; do cp "$$f" /etc/rspamd/local.d/; done
-        cp /integration-local.d/* /etc/rspamd/local.d/
-        chmod -R a+rX /etc/rspamd/local.d
+        cp /integration-override.d/* /etc/rspamd/override.d/
+        # strict.example poses as one of the well-known domains that the image
+        # penalizes when they fail DMARC.
+        mkdir -p /etc/rspamd/local.d/maps.d
+        echo "strict.example both:1.0" > /etc/rspamd/local.d/maps.d/dmarc_whitelist.inc.local
+        chmod -R a+rX /etc/rspamd/local.d /etc/rspamd/override.d
         exec rspamd -f -u _rspamd -g _rspamd
