@@ -195,3 +195,33 @@ def test_dns_survives_a_new_resolver_container(pilot):
     finally:
         subprocess.run(["docker", "rm", "-f", other], capture_output=True)
         pilot.ok("up", "-d", "--wait", "--no-deps", "unbound")
+
+
+# ----- privacy --------------------------------------------------------------
+
+
+def test_rspamd_keeps_no_message_content(pilot):
+    """Not in Redis, not in its volume and not in any log, even after a clean stop."""
+    marker = "zebrafink"
+    raw = mail(
+        f"{marker} subject",
+        f"Received: from {marker}.example.com ([198.51.100.7]) by mx.example.org\r\n"
+        + UNKNOWN_KEY.replace("d=", f"d={marker}."),
+        f"{marker} text https://{marker}.example.com/login {marker}@example.net",
+    ).replace("sender@", f"{marker}@").replace("u@example.org", f"{marker}@example.org").replace("Message-ID: <", f"Message-ID: <{marker}")
+    assert pilot.symbols(raw)
+    pilot.ok("stop", "rspamd")  # writes its history file, if there is one
+    try:
+        files = pilot.ok(
+            "run", "--rm", "-T", "--no-deps", "--entrypoint", "bash", "rspamd", "-c",
+            f"cd /var/lib/rspamd && ls symbols.cache && grep -rl {marker} . || true",
+        ).split()
+        assert files == ["symbols.cache"]  # the listing shows that the right place was searched
+        # Rspamd compresses its history, so the key itself is what matters.
+        keys = pilot.ok("exec", "-T", "redis", "redis-cli", "--scan").split()
+        assert not [key for key in keys if "history" in key], keys
+        assert pilot("exec", "-T", "redis", "grep", "-r", marker, "/data").returncode == 1
+        logs = pilot.ok("logs", "--no-log-prefix")
+        assert "Redis is starting" in logs and marker not in logs, [x for x in logs.splitlines() if marker in x][:3]
+    finally:
+        pilot.ok("up", "-d", "--wait", "rspamd")
