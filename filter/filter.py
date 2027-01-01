@@ -338,6 +338,8 @@ def _reject_accidental_sharing(accounts: list[Account]) -> None:
 def validate_account(acc: Account) -> None:
     if acc.mode not in VALID_MODES:
         raise SystemExit(f"{acc.name}: invalid mode {acc.mode!r}")
+    if acc.policy != OBSERVE and os.environ.get("OBSERVE_ONLY"):
+        raise SystemExit(f"{acc.name}: only mode shadow is allowed here, not {acc.mode!r}")
     if not acc.ssl:
         raise SystemExit(
             f"{acc.name}: ssl must be true, the password is never sent in plaintext"
@@ -2198,11 +2200,12 @@ def install_signal_handlers() -> None:
 def main() -> int:
     configure_logging()
     log = logging.getLogger("main")
-    if not RSPAMD_PASSWORD:
-        log.error("RSPAMD_PASSWORD is unset")
-        return 2
     if not CONFIG_PATH.exists():
         log.error("config not found at %s", CONFIG_PATH)
+        return 2
+    accounts = load_accounts(CONFIG_PATH)
+    if not RSPAMD_PASSWORD and any(acc.policy.learn for acc in accounts):
+        log.error("RSPAMD_PASSWORD is unset, but an account is in an active mode")
         return 2
     init_db()
     install_signal_handlers()
@@ -2226,7 +2229,6 @@ def main() -> int:
         except Exception as ex:  # noqa: BLE001
             log.error("failed to start dashboard: %s", ex)
 
-    accounts = load_accounts(CONFIG_PATH)
     log.info("loaded %d account(s): %s", len(accounts), ", ".join(a.name for a in accounts))
     heartbeat()
 

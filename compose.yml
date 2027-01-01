@@ -1,0 +1,130 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Observation pilot for this repository's own code. Reads and scores, never
+# trains or changes a mailbox. No ports are published.
+# How to use it: docs/03-OBSERVATION-PILOT.md
+name: rspamd-imap-gateway
+
+x-defaults: &defaults
+  restart: unless-stopped
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  logging:
+    driver: json-file
+    options: {max-size: 10m, max-file: "3"}
+
+x-gateway: &gateway
+  <<: *defaults
+  build: ./filter
+  image: rspamd-imap-gateway:local
+  pull_policy: never
+  depends_on:
+    rspamd: {condition: service_healthy}
+  environment: &environment
+    RSPAMD_SCAN_URL: http://rspamd:11333/checkv2
+    TZ: ${TZ:-UTC}
+  tmpfs: [/tmp]
+
+services:
+  # Watches the inboxes of all accounts. Start it with: --profile observe
+  gateway:
+    <<: *gateway
+    profiles: [observe]
+    environment: &account-environment
+      <<: *environment
+      CONFIG_PATH: /run/secrets/accounts
+      OBSERVE_ONLY: "1"
+    secrets: [accounts]
+    volumes: [state:/state]
+    networks: [imap, scan]
+
+  # Evaluates or inspects an account once: run --rm account inspect NAME
+  account:
+    <<: *gateway
+    profiles: [tools]
+    restart: "no"
+    entrypoint: [python, /app/evaluate.py]
+    environment: *account-environment
+    secrets: [accounts]
+    networks: [imap, scan]
+
+  # Evaluates exported mail once: run --rm evaluate FOLDER [FOLDER ...]
+  # Has no credentials and no way out except to Rspamd.
+  evaluate:
+    <<: *gateway
+    profiles: [tools]
+    restart: "no"
+    entrypoint: [python, /app/evaluate.py, files]
+    working_dir: /mail
+    volumes:
+      - type: bind
+        source: ${MAIL_DIR:-./local/mail}
+        target: /mail
+        read_only: true
+        bind: {create_host_path: false}
+    networks: [scan]
+
+  rspamd:
+    <<: *defaults
+    image: rspamd/rspamd:4.3.4@sha256:c153d32e63c872db3541c666edc5768b95c3b9a0585264126fd45e9bf8915cf8
+    depends_on:
+      redis: {condition: service_healthy}
+      unbound: {condition: service_healthy}
+    volumes:
+      - ./rspamd/local.d:/etc/rspamd/local.d:ro
+      - ./deploy/rspamd:/etc/rspamd/override.d:ro
+      - rspamd:/var/lib/rspamd
+    tmpfs: [/tmp]
+    # The check in the image asks the controller, which is off.
+    healthcheck:
+      test: [CMD, bash, -c, "exec 3<>/dev/tcp/127.0.0.1/11333; printf 'GET /ping HTTP/1.0\r\n\r\n' >&3; grep -q pong <&3"]
+      interval: 5s
+      timeout: 4s
+      retries: 12
+    networks: [scan, store, dns, lookups]
+
+  redis:
+    <<: *defaults
+    image: redis:8.8.6-alpine@sha256:4b830f6ad71812b89ad3b7763b41db50258020b466deed3be33cfd60b40a0180
+    user: redis
+    command: [redis-server, --appendonly, "yes", --maxmemory, 1gb, --maxmemory-policy, noeviction]
+    volumes: [redis:/data]
+    healthcheck: {test: [CMD, redis-cli, ping], interval: 5s, timeout: 3s, retries: 10}
+    networks: [store]
+
+  # DNS for Rspamd. DNS_MODE is forward (default) or recursive, see deploy/unbound.
+  unbound:
+    <<: *defaults
+    build: ./deploy/unbound
+    image: rspamd-imap-gateway-unbound:local
+    pull_policy: never
+    command: ["/etc/unbound/${DNS_MODE:-forward}.conf"]
+    # Unhealthy if names cannot be resolved, so a blocked network shows at once.
+    healthcheck: {test: [CMD, nslookup, maps.rspamd.com, 127.0.0.1], interval: 5s, timeout: 4s, retries: 6}
+    networks:
+      dns:
+        aliases: [spamfilter-unbound]
+        # Fixed, because Rspamd looks up the name only once at its start.
+        ipv4_address: ${DNS_NET:-172.30.53}.2
+      lookups:
+
+networks:
+  imap:
+  lookups:
+  scan: {internal: true}
+  store: {internal: true}
+  dns:
+    internal: true
+    ipam:
+      config:
+        # Other containers get addresses from the upper half only.
+        - {subnet: "${DNS_NET:-172.30.53}.0/28", ip_range: "${DNS_NET:-172.30.53}.8/29"}
+
+volumes:
+  state:
+  redis:
+  rspamd:
+
+secrets:
+  accounts:
+    file: ${ACCOUNTS_FILE:-./secrets/accounts.yml}
