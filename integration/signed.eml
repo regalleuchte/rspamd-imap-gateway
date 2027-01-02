@@ -1,0 +1,18 @@
+DKIM-Signature: v=1; a=rsa-sha256; c=relaxed/relaxed; d=signed.example;
+	s=test; t=1798544421; h=from:from:sender:reply-to:subject:subject:date:date:
+	 message-id:message-id:to:to:cc:mime-version:mime-version:
+	 content-type:content-type:content-transfer-encoding:in-reply-to:
+	 references:openpgp:autocrypt;
+	bh=GK1fbfcorsZGefpSQiVO945udXI2GhqYs4CTpWvrqCA=;
+	b=fR9iGQpeZjRgQlVvJDjze0b9lKgsU4zq5jNnDX5G/brnhcQskRWka7Vo9GkcIaDnpjZPnd
+	CZXFWwTOl0WKdIKuV0KutR12oES75At/Os3van5ABOWRsv6g/heTWAtYHp2GI5Z4sxYseV
+	y5tQXgbiu3MkEi4A4ZHS/AVj55NFgnA=
+From: "Anna Example" <anna@signed.example>
+To: user@example.org
+Subject: Minutes of the meeting
+Message-ID: <signed-1@signed.example>
+Date: Mon, 28 Dec 2026 12:00:00 +0100
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+
+Please find the minutes of our meeting attached.
