@@ -42,14 +42,20 @@ from imapclient.exceptions import IMAPClientAbortError, IMAPClientError
 from filter import (
     CONFIG_PATH,
     MAX_FETCH_BYTES,
+    MAX_HOPS,
     Account,
     ReadOnlyClient,
+    Sender,
     detect_delimiter,
     fetch_chunked,
+    host_in,
+    is_private,
     load_accounts,
     open_client,
+    read_hop,
     resolve_folder,
     rspamd_check,
+    sender_of,
 )
 
 MAX_MESSAGES = 1000
@@ -65,7 +71,6 @@ AGE_SYMBOL = "DATE_IN_PAST"
 
 # RFC 6154
 SPECIAL_USE = {"\\all", "\\archive", "\\drafts", "\\flagged", "\\junk", "\\sent", "\\trash"}
-MAX_HOPS = 6
 DELIVERY_HEADERS = ("Return-Path", "Authentication-Results", "Received-SPF", "ARC-Authentication-Results")
 
 
@@ -79,6 +84,12 @@ class Result:
     symbols: dict[str, float]
     when: datetime | None
 
+    @classmethod
+    def of(cls, score: float, symbols: dict[str, float], when: datetime | None) -> Result:
+        kept = {name: points for name, points in symbols.items() if name != AGE_SYMBOL}
+        # Rounded, so that float noise cannot push a score below a threshold.
+        return cls(round(score - symbols.get(AGE_SYMBOL, 0.0), 3), kept, when)
+
 
 @dataclass
 class Folder:
@@ -87,6 +98,10 @@ class Folder:
     too_large: int = 0
     failed: int = 0
     results: list[Result] = field(default_factory=list)
+    # Same messages in the same order, scored with the address of the sending
+    # server. A message without a clear sender keeps its result.
+    with_sender: list[Result] = field(default_factory=list)
+    senders: list[Sender | None] = field(default_factory=list)
 
     @property
     def scores(self) -> list[float]:
@@ -101,7 +116,12 @@ def note(text: str) -> None:
     print(text, file=sys.stderr, flush=True)
 
 
-def evaluate(folder: Folder, messages: Source, identity: str) -> None:
+def score(raw: bytes, identity: str, when: datetime | None, sender: Sender | None = None) -> Result | None:
+    reply = rspamd_check(raw, identity, sender=sender) if sender else rspamd_check(raw, identity)
+    return None if reply is None else Result.of(*reply, when)
+
+
+def evaluate(folder: Folder, messages: Source, identity: str, domains: tuple[str, ...] = ()) -> None:
     misses = 0
     for n, item in enumerate(messages, 1):
         if n % 25 == 0:
@@ -110,18 +130,19 @@ def evaluate(folder: Folder, messages: Source, identity: str) -> None:
             folder.failed += 1
             continue
         raw, when = item
-        reply = rspamd_check(raw, identity)
-        if reply is None:
+        result = score(raw, identity, when)
+        sender = sender_of(raw, domains)
+        second = score(raw, identity, when, sender) if result and sender else result
+        if result is None or second is None:
             folder.failed += 1
             misses += 1
             if misses == GIVE_UP_AFTER:
                 raise RspamdUnavailable
             continue
         misses = 0
-        score, symbols = reply
-        # Rounded, so that float noise cannot push a score below a threshold.
-        score = round(score - symbols.pop(AGE_SYMBOL, 0.0), 3)
-        folder.results.append(Result(score, symbols, when))
+        folder.results.append(result)
+        folder.with_sender.append(second)
+        folder.senders.append(sender)
 
 
 # ----- files ----------------------------------------------------------------
@@ -164,7 +185,7 @@ def sent_at(raw: bytes) -> datetime | None:
         return None
 
 
-def evaluate_files(directories: list[str], limit: int) -> tuple[list[Folder], bool]:
+def evaluate_files(directories: list[str], limit: int, domains: tuple[str, ...] = ()) -> tuple[list[Folder], bool]:
     folders, complete = [], True
     for name in directories:
         path = Path(name)
@@ -177,7 +198,7 @@ def evaluate_files(directories: list[str], limit: int) -> tuple[list[Folder], bo
         folders.append(folder)
         # A fixed sample, because file names say nothing about age.
         sample = sorted(random.Random(0).sample(paths, min(limit, len(paths))))
-        evaluate(folder, file_messages(sample, folder), FILE_IDENTITY)
+        evaluate(folder, file_messages(sample, folder), FILE_IDENTITY, domains)
     return folders, complete
 
 
@@ -288,7 +309,7 @@ class Provider:
     def names(self, host: str | None) -> str | None:
         """The host name if it belongs to the provider."""
         host = (host or "").strip("[]();,").rstrip(".").lower()
-        if re.fullmatch(r"[a-z0-9._-]+", host) and any(host == d or host.endswith("." + d) for d in self.domains):
+        if re.fullmatch(r"[a-z0-9._-]+", host) and host_in(host, self.domains):
             return host
         return None
 
@@ -299,16 +320,9 @@ def address_kind(value: str) -> str:
         address = ipaddress.ip_address(match[1]) if match else None
     except ValueError:
         address = None
-    # Not is_global: documentation ranges stand for public addresses in tests.
     if address is None:
         return "no address"
-    return "private" if any(address in net for net in PRIVATE if net.version == address.version) else "public"
-
-
-PRIVATE = [ipaddress.ip_network(net) for net in (
-    "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16",
-    "fc00::/7", "fe80::/10", "::1/128",
-)]
+    return "private" if is_private(address) else "public"
 
 
 def received_chain(values: list[str], provider: Provider) -> tuple[str, ...]:
@@ -327,8 +341,10 @@ def received_chain(values: list[str], provider: Provider) -> tuple[str, ...]:
         hop = f"from {origin or 'other host'} [{kind}] by {writer or 'other host'}"
         if protocol and protocol[1] in ("SMTP", "ESMTP", "ESMTPS", "ESMTPA", "ESMTPSA", "LMTP", "LMTPS", "LMTPA"):
             hop += f" with {protocol[1]}"
-        if writer and not origin and kind == "public":
-            return (*hops, hop + "  <- sender")
+        if writer and kind == "public":
+            # The service uses an address only if it reads the same from this line.
+            known = isinstance(read_hop(value, provider.domains), Sender)
+            return (*hops, hop + ("  <- sender" if known else "  <- unclear, not used"))
         hops.append(hop)
     return (*hops, "no border found")
 
@@ -410,6 +426,25 @@ def symbol_name(name: str) -> str:
     return re.sub(r"\W", "?", name, flags=re.ASCII)
 
 
+def both_variants(folders: list[Folder]) -> list[Folder]:
+    """Each folder twice, without and with the address of the sending server."""
+    return [variant for f in folders for variant in (
+        f, Folder(f"{f.label}+sender", f.found, f.too_large, f.failed, f.with_sender))]
+
+
+def report_senders(folders: list[Folder]) -> None:
+    for folder in folders:
+        known = [sender for sender in folder.senders if sender]
+        print(f"{folder.label}: {len(known)} of {len(folder.senders)} messages name their sender clearly. "
+              "The others have the same score in both variants.")
+    print("\nTraits of the delivery, share of messages\n")
+    table([["", *(folder.label for folder in folders)],
+           ["empty envelope sender", *(
+               share(sum(s is not None and s.envelope == "<>" for s in f.senders), len(f.senders)) for f in folders)],
+           ["no encryption", *(
+               share(sum("RCVD_NO_TLS_LAST" in r.symbols for r in f.results), len(f.results)) for f in folders)]])
+
+
 def report(folders: list[Folder], outliers: int) -> None:
     print("Messages. Scores leave out the symbol DATE_IN_PAST, which only reflects age.\n")
     rows = [["folder", "found", "scored", "too-large", "failed", "median", "p90", "max"]]
@@ -485,6 +520,8 @@ def parse(argv: list[str] | None) -> argparse.Namespace:
     login.add_argument("name", help="account name in accounts.yml")
 
     files = commands.add_parser("files", parents=[scoring], help="score exported .eml files")
+    files.add_argument("--provider-domain", action="append", default=[], metavar="DOMAIN",
+                       help="also score with the server that handed the message to this domain, repeatable")
     files.add_argument("directory", nargs="+")
     account = commands.add_parser("account", parents=[scoring, login], help="score IMAP folders")
     account.add_argument("folder", nargs="+")
@@ -499,8 +536,9 @@ def parse(argv: list[str] | None) -> argparse.Namespace:
 
 
 def run(args: argparse.Namespace) -> int:
+    domains = tuple(d.lower() for d in getattr(args, "provider_domain", []))
     if args.command == "files":
-        folders, complete = evaluate_files(args.directory, args.limit)
+        folders, complete = evaluate_files(args.directory, args.limit, domains)
     else:
         acc = find_account(args.config, args.name)
         if acc is None:
@@ -510,7 +548,9 @@ def run(args: argparse.Namespace) -> int:
             return 0 if inspect_account(acc, args) else 1
         folders, complete = evaluate_account(acc, args.folder, args.limit)
     if folders:
-        report(folders, max(0, args.outliers))
+        report(both_variants(folders) if domains else folders, max(0, args.outliers))
+        if domains:
+            report_senders(folders)
     return 0 if complete and not any(f.failed for f in folders) else 1
 
 

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import email
 import email.policy
+import ipaddress
 import logging
 import math
 import os
@@ -160,6 +161,9 @@ class Account:
     # value for several accounts to pool their training.
     bayes_user: str | None = None
 
+    # Domains of the provider's mail servers, see `sender_of`. Empty = off.
+    provider_domains: tuple[str, ...] = ()
+
     # Populated at runtime once IMAP delimiter is known.
     delimiter: str = "/"
     folder_map: dict[str, str] = field(default_factory=dict)
@@ -213,6 +217,9 @@ BUILTIN_DEFAULTS: dict[str, Any] = {
     "learn_from_moves": True,
     # Optional. If unset (None), the Bayes model is keyed by acc.user.
     "bayes_user": None,
+    # Optional. Observation then also scores with the address of the server
+    # that handed the message to the provider.
+    "provider_domains": None,
     # When True, look up junk/trash folders via RFC 6154 SPECIAL-USE flags
     # on connect and override the configured names if the server advertises
     # them. Lets Apple Mail / Thunderbird / Outlook users keep their client-
@@ -244,6 +251,15 @@ def _apply_env_overrides(defaults: dict[str, Any]) -> dict[str, Any]:
         except ValueError:
             raise SystemExit(f"env {env_key}={val!r}: not an integer")
     return out
+
+
+def _domains(account: Any, value: Any) -> tuple[str, ...]:
+    names = [value] if isinstance(value, str) else value if value is not None else []
+    if not isinstance(names, list) or not all(
+        isinstance(n, str) and re.fullmatch(r"[a-z0-9-]+(\.[a-z0-9-]+)+", n.lower()) for n in names
+    ):
+        raise SystemExit(f"{account}: provider_domains must be a list of domains")
+    return tuple(n.lower() for n in names)
 
 
 def load_accounts(path: Path) -> list[Account]:
@@ -304,6 +320,7 @@ def load_accounts(path: Path) -> list[Account]:
                 learn_from_moves=bool(merged["learn_from_moves"]),
                 auto_special_folders=bool(merged["auto_special_folders"]),
                 bayes_user=str(merged["bayes_user"]) if merged["bayes_user"] else None,
+                provider_domains=_domains(merged["name"], merged["provider_domains"]),
             )
         except KeyError as ex:
             raise SystemExit(f"account {entry.get('name')!r}: missing config key {ex.args[0]!r}") from ex
@@ -895,21 +912,104 @@ def _number(value: Any) -> float | None:
     return float(value)
 
 
-def rspamd_check(raw: bytes, user: str, url: str | None = None) -> tuple[float, dict[str, float]] | None:
+# ----- the server that handed a message to the provider -----
+
+PRIVATE_NETWORKS = [ipaddress.ip_network(net) for net in (
+    "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16",
+    "fc00::/7", "fe80::/10", "::1/128",
+)]
+MAX_HOPS = 6
+# "from NAME (PTR [ADDRESS]) by SERVER". The sender chooses NAME and PTR, which
+# cannot contain spaces. The address directly before the closing bracket is the
+# one the server saw. Any other form counts as unclear.
+_HOP = re.compile(r"from (\S+) \((?:\S+ )?\[(?:IPv6:)?([0-9A-Fa-f:.]+)\]\) by (\S+)(?: .*)?")
+
+
+@dataclass(frozen=True)
+class Sender:
+    ip: str
+    helo: str | None
+    envelope: str | None  # "<>" stands for the empty sender of automatic replies
+
+
+def is_private(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    # Not is_global: documentation ranges stand for public addresses in tests.
+    return any(address in net for net in PRIVATE_NETWORKS if net.version == address.version)
+
+
+def host_in(host: str, domains: tuple[str, ...]) -> bool:
+    return any(host == d or host.endswith("." + d) for d in domains)
+
+
+def read_hop(value: str, domains: tuple[str, ...]) -> Sender | str:
+    """One Received header: the sender, "internal" or "unclear"."""
+    match = _HOP.fullmatch(" ".join(value.split(";")[0].split()))
+    try:
+        address = ipaddress.ip_address(match[2]) if match else None
+    except ValueError:
+        address = None
+    if address is None or not host_in(match[3].rstrip(".").lower(), domains):
+        return "unclear"
+    if is_private(address):
+        return "internal"
+    helo = match[1] if re.fullmatch(r"[A-Za-z0-9._:\[\]-]{1,255}", match[1]) else None
+    # A stranger can claim to be a server of the provider. To believe that would
+    # mean to trust the next header, which that stranger wrote.
+    if host_in(match[1].rstrip(".").lower(), domains):
+        return "unclear"
+    return Sender(str(address), helo, None)
+
+
+def sender_of(raw: bytes, domains: tuple[str, ...]) -> Sender | None:
+    """Who handed the message to the provider. None if that is not certain.
+
+    Only headers that the provider itself put on top are used.
+    """
+    if not domains:
+        return None
+    try:
+        headers = email.message_from_bytes(
+            re.split(rb"\r?\n\r?\n", raw, maxsplit=1)[0] + b"\r\n\r\n", policy=email.policy.compat32).items()
+    except Exception:  # noqa: BLE001 - hostile input
+        return None
+    envelope, hops = None, 0
+    for name, value in headers:
+        if name.lower() == "return-path" and envelope is None:
+            envelope = str(value).strip()
+        if name.lower() != "received":
+            continue
+        hop = read_hop(str(value), domains)
+        hops += 1
+        if isinstance(hop, Sender):
+            usable = re.fullmatch(r"<[!-;=?-~]{0,320}>", envelope or "")
+            return Sender(hop.ip, hop.helo, envelope if usable else None)
+        if hop == "unclear" or hops == MAX_HOPS:
+            return None
+    return None
+
+
+def rspamd_check(
+    raw: bytes, user: str, url: str | None = None, sender: Sender | None = None
+) -> tuple[float, dict[str, float]] | None:
     """POST to /checkv2. Return the score and the points per symbol, or None on any error.
 
     `user` is the Bayes identity and must match the one used for training.
     `url` is only for the learning trial, which has a second Rspamd.
+    `sender` enables SPF and the blocklists for the sending server.
 
     Symbol details are dropped, because they can contain addresses and domains.
 
-    Sends no SMTP envelope, because after delivery it is unknown. The login or
+    Never sends a recipient, because after delivery it is unknown. The login or
     the To header in its place cost regular mail points: "forged recipient" for
     aliases and lists, "broken headers" for a login that is not an address.
     """
+    headers: dict[str, Any] = identity_header(user)
+    if sender:
+        found = {"IP": sender.ip, "Helo": sender.helo, "From": sender.envelope}
+        headers.update({name: value for name, value in found.items() if value})
     try:
         resp = requests.post(
-            url or RSPAMD_SCAN_URL, data=raw, headers=identity_header(user), timeout=HTTP_TIMEOUT
+            url or RSPAMD_SCAN_URL, data=raw, headers=headers, timeout=HTTP_TIMEOUT
         )
         resp.raise_for_status()
         data = resp.json()
