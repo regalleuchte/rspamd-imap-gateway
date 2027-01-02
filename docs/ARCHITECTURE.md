@@ -63,6 +63,7 @@ Add new entries at the end. State the reason and what it costs.
 | 2027-01-01 | Ask the host's resolver by default, resolve recursively on request | Some networks block all other DNS servers. Blocklists may refuse the host's resolver, which the evaluation reports. |
 | 2027-01-01 | Give the resolver a fixed internal address | Rspamd resolves its name once at start and kept asking the old address. The small subnet can be changed. |
 | 2027-01-02 | Refuse scan requests that name a file | Rspamd allows them by default, so any client of the scan port could have files of its container read. The service always sends the message itself. |
+| 2027-01-02 | Measure training on exported mail before building it | Without training the pilot missed its limit. A separate Rspamd learns in memory and without internet access, so neither the pilot nor a mailbox is affected. Needs 30 instead of 200 messages per class, which makes the result a hint. |
 
 Known deviation: `flag` and `move` still learn from moves between Inbox and Junk, against the decision above. `learn_from_moves` also controls the training folders. Both are separated in M5.
 

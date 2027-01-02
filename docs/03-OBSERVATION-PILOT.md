@@ -93,6 +93,33 @@ On Linux the container reads the files as user 99 and group 100. Group 100 is `u
 
 Only after run 2 went well, and only if the operator wants to. Use the same commands. Leave out `--show-names` if the output will be shared.
 
+## Learning trial
+
+Run 1 measures Rspamd without training. If the result is below the limits, the learning trial shows whether training would change that. It uses the same exported mail and touches no mailbox. At least 30 messages per class must be left to learn from, so 60 spam messages are the minimum.
+
+```sh
+docker compose run --rm trial --provider-flag HEADER ham spam
+docker compose --profile trial rm -sf trial-rspamd trial-redis
+```
+
+`HEADER` is the header in which the provider marks spam with `YES`. Leave the option out if there is none.
+
+- A separate Rspamd learns a part of the messages and judges the others. It has no internet access. What it learned is kept in memory only and is gone after the second command. The Rspamd of the pilot supplies the score without training and learns nothing.
+- **By time:** the older half teaches, the newer half is judged. Age comes from the newest `Received` header, because the sender controls `Date`.
+- **In turns:** four fifths teach, the last fifth is judged, five times. Each message is judged once. Similar messages of one wave can be on both sides, so this result can be too good.
+- **The worse of both results counts**, with the lowest threshold that allows at most 1 false alarm in 500.
+- **Control:** the same with meaningless labels. If that detects much more spam than no training, the measurement is void.
+- The score after training is the score without training plus the points of `BAYES_SPAM` or `BAYES_HAM` with the default weights.
+- Nothing is reported if a message could not be scored or too little was learned.
+
+| Result that counts | Consequence |
+| --- | --- |
+| At least 50% | Continue, with training earlier in the roadmap |
+| 20% to 50% | Collect 200 spam messages and repeat |
+| Below 20% | Recommend to end the project |
+
+These limits were set before the first run.
+
 ## Read the report
 
 - **Threshold table.** In `ham` every hit is a false alarm. In the spam folders every hit is a detection.
