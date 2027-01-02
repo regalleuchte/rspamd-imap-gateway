@@ -38,16 +38,13 @@ def populated(s, monkeypatch):
     s.m.put(IN, mail(12))  # its scan fails
     s.m.put(IN, mail(13))
 
-    def scan(raw, *args, **kwargs):
+    def check(raw, *args, **kwargs):
         s.calls.append(("checkv2", raw, {}))
-        return None if b"m12@" in raw else 12.0
+        return None if b"m12@" in raw else (12.0, {})
 
-    monkeypatch.setattr(f, "rspamd_scan", scan)
+    monkeypatch.setattr(f, "rspamd_check", check)
+    monkeypatch.setattr(f, "rspamd_alive", lambda: True)
     return s
-
-
-def score(s, n):
-    return s.db.get_message(f"m{n}@example.org")["our_score"]
 
 
 def test_observation_leaves_no_trace_and_nothing_to_replay(populated, loop):
@@ -67,7 +64,7 @@ def test_observation_leaves_no_trace_and_nothing_to_replay(populated, loop):
     assert s.m.writes == [] and s.m.snapshot() == before
     assert obs.learned(s) == [] and obs.jobs(s) == 0
     assert "observation_violation" not in obs.events(s)
-    assert score(s, 10) == score(s, 13) == 12 and score(s, 12) is None
+    assert obs.scored(s) == [12, 12, None, 12]
 
     # Switch to an active mode. Nothing seen by shadow may move or train.
     # Only the copy in the training folder, a request by the user, is executed.
@@ -175,5 +172,6 @@ def test_commands_on_the_wire_are_read_only(s, monkeypatch):
     assert cycles == 3 and "conn_error" not in obs.events(s), obs.events(s)
     assert set(verbs) - {"CAPABILITY"} == READ_ONLY
     fetches = [x for x in server.lines if "FETCH" in x.upper()]
-    assert fetches and all("BODY.PEEK[]" in x for x in fetches)
-    assert score(s, 2) == score(s, 3) == 12 and obs.learned(s) == []
+    assert fetches and all("BODY.PEEK[" in x and "BODY[" not in x for x in fetches)
+    assert obs.scored(s) == [12, 12] and obs.learned(s) == []
+    assert any(x.upper().startswith("EXAMINE") and "Spam" in x for x in server.lines)

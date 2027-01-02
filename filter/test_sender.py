@@ -60,6 +60,7 @@ def test_off_without_provider_domains():
 @pytest.mark.parametrize(("lines", "envelope"), [
     (["Return-Path: <>"], "<>"),
     ([], None),
+    (["Return-Path: <>", "Return-Path: <forged@example.net>"], "<>"),  # the provider writes on top
     (["Return-Path: odd value"], None),
     (["Return-Path: <b\u00fc@example.org>"], None),
 ])

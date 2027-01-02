@@ -28,6 +28,11 @@ def learned(s):
     return [c[0] for c in s.calls if c[0].startswith("learn")]
 
 
+def scored(s):
+    """Scores that observation recorded, in the order of arrival in the folder."""
+    return [r["score"] for r in s.db.conn.execute("SELECT score FROM observations ORDER BY rowid")]
+
+
 @pytest.fixture
 def loop(s, monkeypatch):
     """Run the account loop for a number of cycles, then shut it down.
@@ -90,7 +95,7 @@ def test_shadow_needs_only_an_inbox(s, loop):
     before = s.m.snapshot()
     loop()
     assert s.m.writes == [] and s.m.snapshot() == before
-    assert s.db.get_message(base.MID)["our_score"] == 1
+    assert scored(s) == [1]
 
 
 def test_active_mode_still_creates_training_folders(s, loop):
@@ -105,18 +110,18 @@ def test_shadow_ignores_a_return_to_inbox(s, loop):
     s.db.upsert_message(base.MID, J, "sender@example.org", "Example")
     s.m.put(IN, flags=(b"\\Seen", b"$NotJunk"))
     # Directly as well: at startup the stored folder is cleared anyway.
-    s.run(f.scan_inbox)
-    row = s.db.get_message(base.MID)
-    assert learned(s) == [] and row["pending_learn"] is None and "pending_ham" not in events(s)
+    f.observe(s.m, s.db, base.log, s.acc, s.fm, f.AccountState())
     loop(2)
-    assert learned(s) == [] and s.db.get_message(base.MID)["pending_learn"] is None
+    row = s.db.get_message(base.MID)
+    assert scored(s) == [1]
+    assert learned(s) == [] and row["pending_learn"] is None and "pending_ham" not in events(s)
 
 
 def test_shadow_does_not_queue_a_move_to_junk_for_learning(s, loop):
     s.acc.mode = "shadow"
     uid = s.m.put(IN)
     loop(2, on_cycle=lambda n: n == 1 and s.m.move([uid], J))
-    assert learned(s) == [] and s.db.get_message(base.MID)["pending_learn"] is None
+    assert scored(s) == [1] and learned(s) == [] and s.db.get_message(base.MID) is None
 
 
 def test_shadow_leaves_old_junk_in_place(s, loop):
@@ -176,7 +181,7 @@ def test_violation_is_recorded_and_backs_off(s, loop, monkeypatch):
 
     monkeypatch.setattr(f.time, "sleep", sleep)
     monkeypatch.setattr(
-        f, "scan_inbox", lambda *a: f.rspamd_learn(RAW, "spam", "u", policy=s.acc.policy)
+        f, "observe", lambda *a: f.rspamd_learn(RAW, "spam", "u", policy=s.acc.policy)
     )
     loop(0)
     assert "observation_violation" in events(s) and learned(s) == []
@@ -246,7 +251,7 @@ def test_forgotten_step_is_stopped_in_the_loop(s, loop, monkeypatch, step):
     s.m.put(s.acc.ham_train, mail(3))
     before = s.m.snapshot()
     monkeypatch.setattr(f, "RECONNECT_MAX_BACKOFF", 1)
-    monkeypatch.setattr(f, "scan_inbox", lambda *a: getattr(f, step)(*a[:5]))
+    monkeypatch.setattr(f, "observe", lambda *a: getattr(f, step)(*a[:5]))
     loop(0)
     assert "observation_violation" in events(s)
     assert s.m.writes == [] and s.m.snapshot() == before and learned(s) == []
