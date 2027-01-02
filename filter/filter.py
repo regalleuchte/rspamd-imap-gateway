@@ -16,6 +16,7 @@ from __future__ import annotations
 import email
 import email.policy
 import logging
+import math
 import os
 import re
 import signal
@@ -246,7 +247,13 @@ def _apply_env_overrides(defaults: dict[str, Any]) -> dict[str, Any]:
 
 
 def load_accounts(path: Path) -> list[Account]:
-    raw = yaml.safe_load(path.read_text())
+    try:
+        raw = yaml.safe_load(path.read_text())
+    except yaml.YAMLError as ex:
+        # The parser quotes the faulty line, which can be the one with the password.
+        mark = getattr(ex, "problem_mark", None)
+        where = f" near line {mark.line + 1}" if mark else ""
+        raise SystemExit(f"{path}: not valid YAML{where}") from None
     if not isinstance(raw, dict) or "accounts" not in raw:
         raise SystemExit(f"{path}: missing 'accounts' key")
     # Built-ins, then user defaults, then env overrides.
@@ -331,6 +338,8 @@ def _reject_accidental_sharing(accounts: list[Account]) -> None:
 def validate_account(acc: Account) -> None:
     if acc.mode not in VALID_MODES:
         raise SystemExit(f"{acc.name}: invalid mode {acc.mode!r}")
+    if acc.policy != OBSERVE and os.environ.get("OBSERVE_ONLY"):
+        raise SystemExit(f"{acc.name}: only mode shadow is allowed here, not {acc.mode!r}")
     if not acc.ssl:
         raise SystemExit(
             f"{acc.name}: ssl must be true, the password is never sent in plaintext"
@@ -879,29 +888,50 @@ def identity_header(identity: str) -> dict[str, bytes]:
     return {"Deliver-To": identity.encode()}
 
 
-def rspamd_scan(raw: bytes, max_score: float, user: str) -> float | None:
-    """POST to /checkv2. Return numeric score or None on any error.
+def _number(value: Any) -> float | None:
+    """The value as a finite float. None for anything else, including booleans."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        return None
+    return float(value)
+
+
+def rspamd_check(raw: bytes, user: str) -> tuple[float, dict[str, float]] | None:
+    """POST to /checkv2. Return the score and the points per symbol, or None on any error.
 
     `user` is the Bayes identity and must match the one used for training.
+
+    Symbol details are dropped, because they can contain addresses and domains.
 
     Sends no SMTP envelope, because after delivery it is unknown. The login or
     the To header in its place cost regular mail points: "forged recipient" for
     aliases and lists, "broken headers" for a login that is not an address.
     """
     try:
-        headers = identity_header(user)
-        resp = requests.post(RSPAMD_SCAN_URL, data=raw, headers=headers, timeout=HTTP_TIMEOUT)
+        resp = requests.post(
+            RSPAMD_SCAN_URL, data=raw, headers=identity_header(user), timeout=HTTP_TIMEOUT
+        )
         resp.raise_for_status()
         data = resp.json()
-        score = data.get("score")
-        if not isinstance(score, (int, float)):
-            return None
-        score = float(score)
-        if score < -max_score or score > max_score:
-            return None
-        return score
     except (requests.RequestException, ValueError):
         return None
+    score = _number(data.get("score")) if isinstance(data, dict) else None
+    if score is None:
+        return None
+    found = data.get("symbols")
+    symbols = {}
+    for name, entry in found.items() if isinstance(found, dict) else ():
+        points = _number(entry.get("score")) if isinstance(entry, dict) else None
+        if points is not None:
+            symbols[str(name)] = points
+    return score, symbols
+
+
+def rspamd_scan(raw: bytes, max_score: float, user: str) -> float | None:
+    """Score for the service. None on any error or beyond +/- max_score."""
+    result = rspamd_check(raw, user)
+    if result is None or abs(result[0]) > max_score:
+        return None
+    return result[0]
 
 
 def rspamd_learn(raw: bytes, kind: str, user: str, *, policy: Policy) -> str:
@@ -960,7 +990,7 @@ class ReadOnlyClient:
     """
 
     _ALLOWED = frozenset({
-        "login", "logout", "has_capability", "list_folders", "search",
+        "login", "logout", "capabilities", "has_capability", "list_folders", "search",
         "idle", "idle_check", "idle_done",
     })
     # Items that cannot set \Seen. BODY[...] and RFC822 without PEEK do.
@@ -2170,11 +2200,12 @@ def install_signal_handlers() -> None:
 def main() -> int:
     configure_logging()
     log = logging.getLogger("main")
-    if not RSPAMD_PASSWORD:
-        log.error("RSPAMD_PASSWORD is unset")
-        return 2
     if not CONFIG_PATH.exists():
         log.error("config not found at %s", CONFIG_PATH)
+        return 2
+    accounts = load_accounts(CONFIG_PATH)
+    if not RSPAMD_PASSWORD and any(acc.policy.learn for acc in accounts):
+        log.error("RSPAMD_PASSWORD is unset, but an account is in an active mode")
         return 2
     init_db()
     install_signal_handlers()
@@ -2198,7 +2229,6 @@ def main() -> int:
         except Exception as ex:  # noqa: BLE001
             log.error("failed to start dashboard: %s", ex)
 
-    accounts = load_accounts(CONFIG_PATH)
     log.info("loaded %d account(s): %s", len(accounts), ", ".join(a.name for a in accounts))
     heartbeat()
 

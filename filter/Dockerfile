@@ -1,4 +1,4 @@
-FROM python:3.14-slim
+FROM python:3.14.11-slim@sha256:6d1ef73b35eb9aa9e2e268517bc82e2e8ec7a74dbac397b46c70b020331084d0
 
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
@@ -16,7 +16,7 @@ RUN apt-get update \
 COPY requirements.txt .
 RUN pip install -r requirements.txt
 
-COPY filter.py bootstrap_train.py dashboard.py favicon.png ./
+COPY filter.py evaluate.py bootstrap_train.py dashboard.py favicon.png ./
 
 # Read-only web dashboard; disabled by default. Operator opts in by
 # setting DASHBOARD_USER + DASHBOARD_PASSWORD.

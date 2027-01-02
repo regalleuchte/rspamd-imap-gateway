@@ -51,9 +51,12 @@ python3 -m venv .venv
 docker compose -f integration/compose.yml up -d --wait
 .venv/bin/python -m pytest -q integration
 docker compose -f integration/compose.yml down -v
+
+# The observation pilot in compose.yml. Needs Docker and internet access, takes under a minute.
+.venv/bin/python -m pytest -q deploy
 ```
 
-- Run `filter` for every change. Run `integration` when touching `rspamd/`, scoring or learning. A skipped integration run is not evidence.
+- Run `filter` for every change. Run `integration` when touching `rspamd/`, scoring or learning. Run `deploy` when touching `compose.yml`, `deploy/` or `filter/Dockerfile`. A skipped run is not evidence.
 - Some tests pass because a defect exists. When fixing it, invert the assertion in the same commit and rename the test. Do not delete or loosen it.
 - Cover restart, cancellation, duplicates and partial failure where relevant. A mock establishes control flow, not provider or classifier behavior.
 
@@ -62,9 +65,11 @@ docker compose -f integration/compose.yml down -v
 | Path | Content |
 | --- | --- |
 | `filter/filter.py` | Service: configuration, policy, read-only client, SQLite state, scan loop, moves, training, retention |
+| `filter/evaluate.py` | Evaluation and inventory CLI, reads only, prints no message content |
 | `filter/bootstrap_train.py` | Training CLI, shares helpers with the service |
 | `filter/dashboard.py` | Inherited optional web UI, out of scope until M6 |
-| `rspamd/local.d/` | Rspamd profile, mounted as is by `integration/compose.yml` |
+| `rspamd/local.d/` | Rspamd profile, mounted as is by both Compose files |
+| `compose.yml`, `deploy/` | Observation pilot: services, resolver, settings that only apply there |
 | `unraid/`, `ca_profile.xml`, `docker-compose.upstream.yml.example` | Inherited, installs upstream. Do not run or extend |
 
 ## Known traps
@@ -76,6 +81,8 @@ docker compose -f integration/compose.yml down -v
 - Without a client address Rspamd uses the top `Received` header. A `Rcpt` that is not an address costs 8 points.
 - A file missing from `rspamd/local.d/` means the default of the image, not off. Greylisting and the neural module are on by default.
 - In the Bayes classifier `expire = 0` deletes tokens. `-1` keeps them.
+- Rspamd resolves the name of its DNS server once at start.
+- Rspamd keeps recent results with addresses in Redis and in `rspamd.history`, and logs recipients at level `info`.
 - Bayes stays silent below 200 learned messages per class.
 
 ## Completion

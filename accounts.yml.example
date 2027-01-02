@@ -1,4 +1,5 @@
-# Development fixture only. Do not supply real credentials.
+# Copy to secrets/accounts.yml for the observation pilot, see
+# docs/03-OBSERVATION-PILOT.md. Never enter real credentials in this example.
 # shadow (the default) only reads the inbox and scores new mail. It ignores the
 # learning and retention settings below. ssl: false is rejected in every mode.
 # Retention is off by default. Values above 0 move old mail to Trash in flag

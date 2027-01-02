@@ -57,6 +57,12 @@ Add new entries at the end. State the reason and what it costs.
 | 2026-12-29 | Refuse to start if accounts would share a Bayes model by accident | The same login at two providers mixed two mailboxes. Sharing needs the same `bayes_user` on every account involved. |
 | 2026-12-29 | Keep the fuzzy lookup of the image switched on | It recognizes known bulk mail before Bayes is trained. Hashes of message parts go to rspamd.com. The off switch is documented, a local-only profile follows in M6. |
 | 2026-12-29 | Keep learned tokens without expiry | Feedback is rare and explicit. Redis grows with every trained message and refuses new training at its memory limit. |
+| 2027-01-01 | Evaluate exported `.eml` files as well as IMAP folders | The disposable account holds no real mail. Files need no credentials and cannot endanger a mailbox. Their export may have changed them. |
+| 2027-01-01 | Run exported mail in a container that reaches only Rspamd | Untrusted files meet no credentials and no way out. Costs a second service definition. |
+| 2027-01-01 | Switch off history, controller and detailed logs of Rspamd in the pilot | They would store subjects, addresses and link domains. Moved forward from M6. Troubleshooting needs a temporary change of the log level. |
+| 2027-01-01 | Ask the host's resolver by default, resolve recursively on request | Some networks block all other DNS servers. Blocklists may refuse the host's resolver, which the evaluation reports. |
+| 2027-01-01 | Give the resolver a fixed internal address | Rspamd resolves its name once at start and kept asking the old address. The small subnet can be changed. |
+| 2027-01-02 | Refuse scan requests that name a file | Rspamd allows them by default, so any client of the scan port could have files of its container read. The service always sends the message itself. |
 
 Known deviation: `flag` and `move` still learn from moves between Inbox and Junk, against the decision above. `learn_from_moves` also controls the training folders. Both are separated in M5.
 

@@ -126,9 +126,11 @@ class WireHandler(socketserver.StreamRequestHandler):
                 self.send("* SEARCH " + " ".join(str(u) for u in box if u >= min(low, max(box))))
             elif verb == "FETCH":
                 for uid in map(int, command.split()[2].split(",")):
-                    raw = box[uid]
+                    raw, item = box[uid], "BODY[]"
+                    if "[HEADER]" in command:
+                        raw, item = raw.split(b"\r\n\r\n")[0] + b"\r\n\r\n", "BODY[HEADER]"
                     head = f"* {uid} FETCH (UID {uid} FLAGS () " \
-                           f'INTERNALDATE "28-Dec-2026 12:00:00 +0000" BODY[] {{{len(raw)}}}\r\n'
+                           f'INTERNALDATE "28-Dec-2026 12:00:00 +0000" {item} {{{len(raw)}}}\r\n'
                     self.send(head.encode() + raw + b")\r\n")
             elif verb == "IDLE":
                 self.send("+ idling")

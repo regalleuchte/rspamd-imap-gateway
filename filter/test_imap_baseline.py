@@ -53,6 +53,9 @@ class Mail:
     def has_capability(self, name):
         return True
 
+    def capabilities(self):
+        return (b"IMAP4REV1", b"IDLE", b"MOVE")
+
     def list_folders(self):
         self._record("LIST")
         return [((), b"/", name) for name in self.box]
@@ -89,7 +92,7 @@ class Mail:
         if name not in self.box:
             raise IMAPClientError(f"no such folder: {name}")
         self.name = name
-        return {b"UIDVALIDITY": 100}
+        return {b"UIDVALIDITY": 100, b"UIDNEXT": self.idx + 1, b"EXISTS": len(self.box[name])}
 
     def search(self, keys):
         self._record("SEARCH", self.name)
@@ -115,9 +118,13 @@ class Mail:
                 continue
             data, flags, _ = self.box[self.name][uid]
             out[uid] = {b"FLAGS": flags}
+            if b"RFC822.SIZE" in fields:
+                out[uid][b"RFC822.SIZE"] = len(data)
             if b"BODY.PEEK[]" in fields:
                 self.bodies.append((self.name, uid))
                 out[uid][b"BODY[]"] = data
+            elif b"BODY.PEEK[HEADER]" in fields:
+                out[uid][b"BODY[HEADER]"] = data.split(b"\r\n\r\n")[0] + b"\r\n\r\n"
             elif fields[0].startswith(b"BODY.PEEK[HEADER"):
                 out[uid][b"BODY[HEADER.FIELDS (MESSAGE-ID)]"] = data
         return out

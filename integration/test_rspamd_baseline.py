@@ -234,6 +234,12 @@ def test_received_headers_do_not_stand_in_for_the_client(hops):
     assert not [name for name in found if name.startswith(client_checks)]
 
 
+@pytest.mark.parametrize("header", ["File", "Path"])
+def test_scan_requests_cannot_read_files_of_rspamd(header):
+    response = requests.post(SCAN, data=mail(HAM, address()), headers={header: "/etc/passwd"}, timeout=30)
+    assert response.status_code == 400 and "not allowed" in response.json()["error"]
+
+
 def test_dmarc_failure_without_spf_costs_nothing():
     """DMARC passes with SPF or DKIM. SPF cannot be checked, so a failure proves nothing."""
     raw = mail(HAM, "u@example.org").replace(b"From: sender@example.com", b"From: news@strict.example")
