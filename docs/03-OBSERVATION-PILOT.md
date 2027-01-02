@@ -31,7 +31,7 @@ Accounts in `flag` or `move` mode are refused. The controller of Rspamd is off. 
 
 Settings are optional and listed in [.env.example](../.env.example).
 
-**DNS.** By default `unbound` asks the resolver of the host. Many blocklists refuse large public resolvers. The report then names the refused lists. If the network allows outgoing DNS to any server, set `DNS_MODE=recursive`. If `unbound` becomes unhealthy in this mode, the network blocks it. Recursive mode was only tested in a network that blocks it, where it failed as described.
+**DNS.** By default `unbound` asks the resolver of the host. Many blocklists refuse large public resolvers. The report then names the refused lists. If the network allows outgoing DNS to any server, set `DNS_MODE=recursive`. It gives more complete scores: on the same amd64 host all five tested DNS lists answered in this mode, while URIBL and DNSWL refused the resolver of the host. If `unbound` becomes unhealthy in this mode, the network blocks it.
 
 ## Run 1 · Exported mail
 
@@ -40,18 +40,22 @@ Settings are optional and listed in [.env.example](../.env.example).
 
    | Folder | Content |
    | --- | --- |
-   | `ham` | At least 500 wanted messages, including newsletters and invoices |
-   | `spam-caught` | Spam that the provider sorted out |
-   | `spam-missed` | Spam that arrived in the inbox |
+   | `ham` | At least 500 wanted messages: personal mail, subscribed newsletters, mailing lists, invoices, orders, parcel notices, password resets. Also wanted mail that the provider took for spam. |
+   | `spam-caught` | Spam and phishing that the provider itself put into its spam folder |
+   | `spam-missed` | Spam and phishing that arrived in the inbox, even if it was moved or deleted by hand later |
 
    If nobody knows which spam the provider caught, use one folder `spam`. The comparison with the provider is then not possible.
+
+   - Each message belongs in one folder only. Judge it by whether it was wanted, not by how it looks.
+   - Take `ham` from the whole mix and mostly from the last twelve months. A selection of harmless messages hides false alarms.
+   - Leave out sent mail, drafts and messages that nobody can classify.
 3. Score them. The folder is mounted read-only:
 
    ```sh
    MAIL_DIR=~/mail-export docker compose run --rm evaluate --limit 1000 ham spam-caught spam-missed
    ```
 
-On Linux user 99 in the container must be able to read the files.
+On Linux the container reads the files as user 99 and group 100. Group 100 is `users` on Debian. If the report counts every message as failed, the files are probably private to their owner. If they belong to group 100, `chmod -R g+rX FOLDER` is enough. Use a folder that other people cannot open, and delete it after the evaluation.
 
 ## Run 2 · Disposable account
 
