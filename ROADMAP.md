@@ -2,7 +2,7 @@
 
 **Goal** — Run a small, self-hosted post-delivery spam filter on Linux for existing IMAP accounts. A user should be able to inspect decisions and correct mistakes from an ordinary mail client. Support for one provider must not shape the protocol model.
 
-**Current state** — Development baseline. M1 and M2 are done: `shadow` is read-only, and each score belongs to its message. M3 has measured exported mail: 12% of the spam is detected without training and 28% with a small trained model, each without false alarms. The goal is 50%. The maintainer decides how to go on. Everything else still behaves as described in [BASELINE.md](docs/BASELINE.md). Check off work only when its tests and documentation are in the repository.
+**Current state** — Development baseline. M1 and M2 are done: `shadow` is read-only, and each score belongs to its message. M3 has measured exported mail: 12% of the spam is detected without training and 28% with a small trained model, each without false alarms. The goal is 50%. Next, 30 days of read-only observation show what is detected on arrival. Everything else still behaves as described in [BASELINE.md](docs/BASELINE.md). Check off work only when its tests and documentation are in the repository.
 
 **Order** — Work from top to bottom. M1 and M2 make observation safe and its scores meaningful. M3 then answers on real mail whether the approach is worth the remaining effort. Everything that changes a mailbox comes after that.
 
@@ -28,6 +28,7 @@ Task and evidence: [docs/02-TRUSTWORTHY-SCORES.md](docs/02-TRUSTWORTHY-SCORES.md
 - [x] Provide a read-only evaluation command: score a bounded number of messages from given IMAP folders or exported `.eml` files and report the score distribution per folder, without subjects or addresses.
 - [x] Provide a minimal Compose file for this repository's own code: pinned images, no published ports, secrets outside Git and readable only by the service user.
 - [ ] The operator runs both on a disposable STRATO account first. Record capabilities, folder names, delimiter, special-use flags, `Delivered-To` behavior, which `Received` header names the real sender, and proof of an unchanged mailbox. Only then may the operator choose to observe a real account.
+- [x] Record for 30 days what observation sees, without subjects or addresses: both scores with and without the sending server, and where the user puts each message. Provide a review that needs no mailbox.
 - [ ] Compare provider-only and gateway-assisted results on independently labeled mail. Decide whether to continue, and with which threshold. The limits are set in advance.
 
 Task, instructions and results: [docs/03-OBSERVATION-PILOT.md](docs/03-OBSERVATION-PILOT.md).

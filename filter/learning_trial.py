@@ -24,17 +24,24 @@ from collections import Counter
 from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from datetime import datetime, timezone
-from email.utils import parsedate_to_datetime
+from datetime import datetime
 from pathlib import Path
 from typing import TypeVar
 
-from evaluate import AGE_SYMBOL, FILE_IDENTITY, Folder, eml_files, file_messages, note, share, table
-from filter import ACTIVE, rspamd_check, rspamd_learn
+from evaluate import (
+    AGE_SYMBOL,
+    FILE_IDENTITY,
+    HAM_PER_FALSE_ALARM,
+    Folder,
+    best,
+    eml_files,
+    file_messages,
+    note,
+    share,
+    table,
+)
+from filter import ACTIVE, arrived_at, rspamd_check, rspamd_learn
 
-# One false alarm in this many wanted messages is allowed.
-HAM_PER_FALSE_ALARM = 500
-LIMITS = [n / 2 for n in range(41)]  # thresholds 0 to 20
 FOLDS = 5
 # Must match min_learns in deploy/trial/classifier-bayes.conf.
 MIN_LEARNED = 30
@@ -74,26 +81,7 @@ class Outcome:
         return self.best(trained)[1] / len(self.scores(True, trained))
 
 
-def best(spam: list[float], ham: list[float]) -> tuple[float | None, int, int]:
-    """Lowest threshold within the allowed false alarms, its detections and its false alarms."""
-    for limit in LIMITS:
-        alarms = sum(score >= limit for score in ham)
-        if alarms <= len(ham) // HAM_PER_FALSE_ALARM:
-            return limit, sum(score >= limit for score in spam), alarms
-    return None, 0, 0
-
-
 # ----- messages -------------------------------------------------------------
-
-
-def arrived_at(head: bytes) -> datetime | None:
-    """Date of the newest Received header. The sender controls Date and all older ones."""
-    match = re.search(rb"^Received:((?:.*)(?:\n[ \t].*)*)", head, re.IGNORECASE | re.MULTILINE)
-    try:
-        when = parsedate_to_datetime(match[1].rpartition(b";")[2].decode("ascii").strip()) if match else None
-    except ValueError:
-        return None
-    return when.replace(tzinfo=timezone.utc) if when and when.tzinfo is None else when
 
 
 def read(path: Path) -> bytes | None:

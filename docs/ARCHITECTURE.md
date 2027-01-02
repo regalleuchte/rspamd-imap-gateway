@@ -64,6 +64,10 @@ Add new entries at the end. State the reason and what it costs.
 | 2027-01-01 | Give the resolver a fixed internal address | Rspamd resolves its name once at start and kept asking the old address. The small subnet can be changed. |
 | 2027-01-02 | Refuse scan requests that name a file | Rspamd allows them by default, so any client of the scan port could have files of its container read. The service always sends the message itself. |
 | 2027-01-02 | Measure training on exported mail before building it | Without training the pilot missed its limit. A separate Rspamd learns in memory and without internet access, so neither the pilot nor a mailbox is affected. Needs 30 instead of 200 messages per class, which makes the result a hint. |
+| 2027-01-02 | Use the address of the sending server, but only from the line the provider wrote | Enables SPF and blocklists for senders. Anything unclear switches it off for that message, because lower lines can be forged. Needs `provider_domains` per account. |
+| 2027-01-02 | Observe a real mailbox for 30 days with both variants | Exported mail cannot show what blocklists say on arrival. Costs twice the scans. The limits for the result were set before. |
+| 2027-01-02 | Observation also reads the spam folder and keeps its own table | Replaces "Observation reads the inbox only". Where the user puts a message is the label for the review. It is never used to train. A digest of the header is the key, so nothing in the table names a person, and duplicate or missing Message-IDs do no harm. |
+| 2027-01-02 | An active mode does not act on mail that observation has seen | The search for new mail can return the last message again. |
 
 Known deviation: `flag` and `move` still learn from moves between Inbox and Junk, against the decision above. `learn_from_moves` also controls the training folders. Both are separated in M5.
 

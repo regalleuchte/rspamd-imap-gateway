@@ -29,6 +29,8 @@ __pycache__/
 
 # Local mail fixtures and machine-specific state
 *.eml
+# Synthetic, signed with a key made for the test
+!integration/signed.eml
 *.mbox
 *.sqlite*
 *.db

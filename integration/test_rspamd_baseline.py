@@ -255,6 +255,17 @@ def test_dmarc_success_by_signature_still_counts():
     assert changed["R_DKIM_REJECT"]["score"] > 0 and "DMARC_POLICY_ALLOW" not in changed
 
 
+@pytest.mark.parametrize(("ip", "spf", "listed"), [
+    ("198.51.100.7", "R_SPF_ALLOW", False), ("198.51.100.8", "R_SPF_ALLOW", True), ("198.51.100.9", "R_SPF_FAIL", False),
+])
+def test_sender_address_enables_spf_and_blocklists(ip, spf, listed):
+    raw = mail(HAM, "u@example.org")
+    sender = f.Sender(ip, "mail.signed.example", "<bounce@signed.example>")
+    found = f.rspamd_check(raw, "u@example.org", sender=sender)[1]
+    assert spf in found and ("RBL_SPAMHAUS_XBL" in found) == listed
+    assert not {"R_SPF_ALLOW", "R_SPF_FAIL", "RBL_SPAMHAUS_XBL"} & set(f.rspamd_check(raw, "u@example.org")[1])
+
+
 def test_read_receipt_request_costs_nothing():
     raw = mail(HAM, "u@example.org", extra="Disposition-Notification-To: sender@example.com\r\n")
     assert service_symbols(raw, "u@example.org")["HEADER_FORGED_MDN"]["score"] == 0

@@ -35,7 +35,7 @@ services:
       CONFIG_PATH: /run/secrets/accounts
       OBSERVE_ONLY: "1"
     secrets: [accounts]
-    volumes: [state:/state]
+    volumes: ["${STATE_PATH:-state}:/state"]
     networks: [imap, scan]
 
   # Evaluates or inspects an account once: run --rm account inspect NAME
@@ -47,6 +47,17 @@ services:
     environment: *account-environment
     secrets: [accounts]
     networks: [imap, scan]
+
+  # Shows what the gateway recorded: run --rm review NAME
+  # Reads the database only, without network and credentials.
+  review:
+    <<: *gateway
+    profiles: [tools]
+    restart: "no"
+    entrypoint: [python, /app/evaluate.py, review]
+    depends_on: {}
+    volumes: ["${STATE_PATH:-state}:/state"]
+    network_mode: none
 
   # Evaluates exported mail once: run --rm evaluate FOLDER [FOLDER ...]
   # Has no credentials and no way out except to Rspamd.

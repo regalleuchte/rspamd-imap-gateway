@@ -2,7 +2,7 @@
 
 A self-hosted filter that checks mail **after delivery**. It reads messages from an existing IMAP mailbox, asks a local [Rspamd](https://rspamd.com/) instance for a score, and can move suspicious mail into a server-side folder. You keep your provider, clients and MX records. A notification can arrive before a message is filtered.
 
-**Development baseline · unsuitable for live mailboxes.** The default `shadow` mode now only reads the inbox and scores new mail. It cannot change the mailbox or request training. Each score now belongs to its message, but detection quality on real mail is untested. The [observation pilot](docs/03-OBSERVATION-PILOT.md) measures it. Until its result is known, use exported mail or a disposable account.
+**Development baseline · unsuitable for live mailboxes.** The default `shadow` mode now only reads inbox and spam folder and scores new mail. It cannot change the mailbox or request training. Each score now belongs to its message, but detection quality on real mail is untested. The [observation pilot](docs/03-OBSERVATION-PILOT.md) measures it. Until its result is known, use exported mail or a disposable account.
 
 This independent community fork starts at [marcelverdult/imap-spamfilter @ 74e5955](https://github.com/marcelverdult/imap-spamfilter/tree/74e5955cb6e4c5ede8279baca88bddc5e2c02f65). It has no affiliation with the Rspamd project. The upstream tag `v1.0.0` predates this fork.
 

@@ -286,3 +286,51 @@ def test_broken_config_does_not_print_the_password(tmp_path):
     assert stop.value.__cause__ is None and stop.value.__suppress_context__
     with pytest.raises(yaml.YAMLError):  # control: the parser itself quotes it
         yaml.safe_load(path.read_text())
+
+
+# ----- sender address -------------------------------------------------------
+
+
+@pytest.fixture
+def variants(monkeypatch):
+    """With a sender every message costs 5 points more."""
+    asked = []
+
+    def check(raw, user, url=None, sender=None):
+        asked.append(sender)
+        return (7.0, {"BASE": 2.0, "RBL_X": 5.0}) if sender else (2.0, {"BASE": 2.0})
+
+    monkeypatch.setattr(cli, "rspamd_check", check)
+    return asked
+
+
+def border(source):
+    return f"Received: from {source} by in.mx.example.net (x) with ESMTP id 1; Mon, 28 Dec 2026 12:00:00 +0000\r\n".encode()
+
+
+def test_files_are_scored_with_and_without_the_sender(variants, run, tmp_path):
+    (tmp_path / "ham").mkdir()
+    (tmp_path / "ham/1.eml").write_bytes(b"Return-Path: <>\r\n" + border("a.example.org ([198.51.100.7])") + message())
+    (tmp_path / "ham/2.eml").write_bytes(border("odd") + message())
+    code, out, _ = run("files", "--provider-domain", "mx.example.net", tmp_path / "ham")
+    assert code == 0 and len(variants) == 3
+    assert row(out, "ham")[1:5] == ["2", "2", "0", "0"] and row(out, "ham+sender")[1:5] == ["2", "2", "0", "0"]
+    # The message with an unclear border keeps its score in both variants.
+    assert row(out, "5") == ["5", "0", "0.0%", "1", "50.0%"]
+    assert "ham: 1 of 2 messages name their sender clearly" in out
+    assert row(out, "empty") == ["empty", "envelope", "sender", "50.0%"]
+
+
+def test_sender_is_not_used_without_the_option(variants, run, tmp_path):
+    (tmp_path / "ham").mkdir()
+    (tmp_path / "ham/1.eml").write_bytes(border("a.example.org ([198.51.100.7])") + message())
+    out = run("files", tmp_path / "ham")[1]
+    assert variants == [None] and "sender" not in out
+
+
+def test_failed_sender_check_counts_as_failure(run, tmp_path, monkeypatch):
+    monkeypatch.setattr(cli, "rspamd_check", lambda raw, user, url=None, sender=None: None if sender else (1.0, {}))
+    (tmp_path / "ham").mkdir()
+    (tmp_path / "ham/1.eml").write_bytes(border("a.example.org ([198.51.100.7])") + message())
+    code, out, _ = run("files", "--provider-domain", "mx.example.net", tmp_path / "ham")
+    assert code == 1 and row(out, "ham")[1:5] == ["1", "0", "0", "1"]

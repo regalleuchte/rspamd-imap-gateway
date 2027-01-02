@@ -15,6 +15,9 @@ from __future__ import annotations
 
 import email
 import email.policy
+import hashlib
+import ipaddress
+import json
 import logging
 import math
 import os
@@ -27,14 +30,16 @@ import threading
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from email.utils import parseaddr
+from datetime import datetime, timezone
+from email.utils import parseaddr, parsedate_to_datetime
 from pathlib import Path
 from typing import Any, Iterator
+from urllib.parse import urljoin
 
 import requests
 import yaml
 from imapclient import IMAPClient
-from imapclient.exceptions import IMAPClientError
+from imapclient.exceptions import IMAPClientAbortError, IMAPClientError
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -78,6 +83,11 @@ RECONNECT_MIN_BACKOFF = 5
 RECONNECT_MAX_BACKOFF = 300
 HTTP_TIMEOUT = 30
 MAX_FETCH_BYTES = 5 * 1024 * 1024
+OBSERVATION_KEEP_S = 180 * 86400
+OBSERVE_TRIES = 5                # per message, while Rspamd itself answers
+# A message found in the spam folder this soon after its arrival was put there
+# by the provider. Later, e.g. after a power cut, it may have been the user.
+DIRECT_TO_JUNK_S = 15 * 60
 
 JUNK_KEYWORD = "$Junk"           # RFC 5788 - verify with your client
 NOTJUNK_KEYWORD = "$NotJunk"
@@ -160,6 +170,9 @@ class Account:
     # value for several accounts to pool their training.
     bayes_user: str | None = None
 
+    # Domains of the provider's mail servers, see `sender_of`. Empty = off.
+    provider_domains: tuple[str, ...] = ()
+
     # Populated at runtime once IMAP delimiter is known.
     delimiter: str = "/"
     folder_map: dict[str, str] = field(default_factory=dict)
@@ -213,6 +226,9 @@ BUILTIN_DEFAULTS: dict[str, Any] = {
     "learn_from_moves": True,
     # Optional. If unset (None), the Bayes model is keyed by acc.user.
     "bayes_user": None,
+    # Optional. Observation then also scores with the address of the server
+    # that handed the message to the provider.
+    "provider_domains": None,
     # When True, look up junk/trash folders via RFC 6154 SPECIAL-USE flags
     # on connect and override the configured names if the server advertises
     # them. Lets Apple Mail / Thunderbird / Outlook users keep their client-
@@ -244,6 +260,15 @@ def _apply_env_overrides(defaults: dict[str, Any]) -> dict[str, Any]:
         except ValueError:
             raise SystemExit(f"env {env_key}={val!r}: not an integer")
     return out
+
+
+def _domains(account: Any, value: Any) -> tuple[str, ...]:
+    names = [value] if isinstance(value, str) else value if value is not None else []
+    if not isinstance(names, list) or not all(
+        isinstance(n, str) and re.fullmatch(r"[a-z0-9-]+(\.[a-z0-9-]+)+", n.lower()) for n in names
+    ):
+        raise SystemExit(f"{account}: provider_domains must be a list of domains")
+    return tuple(n.lower() for n in names)
 
 
 def load_accounts(path: Path) -> list[Account]:
@@ -304,6 +329,7 @@ def load_accounts(path: Path) -> list[Account]:
                 learn_from_moves=bool(merged["learn_from_moves"]),
                 auto_special_folders=bool(merged["auto_special_folders"]),
                 bayes_user=str(merged["bayes_user"]) if merged["bayes_user"] else None,
+                provider_domains=_domains(merged["name"], merged["provider_domains"]),
             )
         except KeyError as ex:
             raise SystemExit(f"account {entry.get('name')!r}: missing config key {ex.args[0]!r}") from ex
@@ -500,6 +526,36 @@ CREATE TABLE IF NOT EXISTS quarantined_intent (
     requested_at   INTEGER,
     quarantined_at INTEGER NOT NULL,
     reason         TEXT NOT NULL
+);
+
+-- What observation saw, one row per message, for the review. Holds nothing
+-- that identifies a message, a person or a server: `mail` is a digest of the
+-- header, which stays the same when a mail client moves the message.
+CREATE TABLE IF NOT EXISTS observations (
+    account        TEXT NOT NULL,
+    mail           TEXT NOT NULL,
+    uidvalidity    INTEGER NOT NULL,            -- of the folder it was last seen in
+    uid            INTEGER NOT NULL,
+    arrived        INTEGER NOT NULL,
+    junk_at        INTEGER,                     -- put into the spam folder, NULL = wanted
+    provider       INTEGER,                     -- 1 = went there directly, NULL = unclear
+    tries          INTEGER NOT NULL DEFAULT 0,
+    too_large      INTEGER NOT NULL DEFAULT 0,
+    scored_at      INTEGER,
+    score          REAL,
+    symbols        TEXT,                        -- JSON, symbol name to points
+    sender_known   INTEGER,
+    null_sender    INTEGER,                     -- empty envelope sender
+    sender_score   REAL,                        -- with the address of the sending server
+    sender_symbols TEXT,
+    PRIMARY KEY (account, mail)
+);
+
+-- Hours (unix time / 3600) in which observation looked into the inbox.
+CREATE TABLE IF NOT EXISTS observed_hours (
+    account TEXT NOT NULL,
+    hour    INTEGER NOT NULL,
+    PRIMARY KEY (account, hour)
 );
 """
 
@@ -743,6 +799,56 @@ class Db:
             (self.account, folder, uidvalidity, max_uid),
         )
 
+    # ----- observation ------------------------------------------------------
+
+    def observe_mail(
+        self, mail: str, uidvalidity: int, uid: int, arrived: int, *, junk: bool, provider: bool | None, too_large: bool
+    ) -> None:
+        """Record where a message is now. Known messages keep origin and scores."""
+        now = int(time.time())
+        self.conn.execute(
+            """
+            INSERT INTO observations(account, mail, uidvalidity, uid, arrived, junk_at, provider, too_large)
+            VALUES(?,?,?,?,?,?,?,?)
+            ON CONFLICT(account, mail) DO UPDATE SET
+                uidvalidity=excluded.uidvalidity, uid=excluded.uid, junk_at=excluded.junk_at
+            """,
+            (self.account, mail, uidvalidity, uid, arrived, now if junk else None, provider, too_large),
+        )
+
+    def was_observed(self, mail: str) -> bool:
+        return self.conn.execute(
+            "SELECT 1 FROM observations WHERE account=? AND mail=?", (self.account, mail)).fetchone() is not None
+
+    def unscored_mail(self, uidvalidity: int, junk: bool) -> list[sqlite3.Row]:
+        return self.conn.execute(
+            """
+            SELECT mail, uid FROM observations
+             WHERE account=? AND uidvalidity=? AND (junk_at IS NOT NULL)=?
+               AND scored_at IS NULL AND too_large=0 AND tries<?
+             ORDER BY uid
+            """,
+            (self.account, uidvalidity, junk, OBSERVE_TRIES),
+        ).fetchall()
+
+    def update_observation(self, mail: str, **fields: Any) -> None:
+        columns = ", ".join(f"{name}=?" for name in fields)
+        self.conn.execute(
+            f"UPDATE observations SET {columns} WHERE account=? AND mail=?",
+            (*fields.values(), self.account, mail),
+        )
+
+    def mark_hour(self) -> None:
+        self.conn.execute(
+            "INSERT OR IGNORE INTO observed_hours(account, hour) VALUES(?,?)",
+            (self.account, int(time.time()) // 3600),
+        )
+
+    def prune_observations(self) -> None:
+        cutoff = int(time.time()) - OBSERVATION_KEEP_S
+        self.conn.execute("DELETE FROM observations WHERE account=? AND arrived<?", (self.account, cutoff))
+        self.conn.execute("DELETE FROM observed_hours WHERE account=? AND hour<?", (self.account, cutoff // 3600))
+
     # ----- rate limiting ----------------------------------------------------
 
     def record_rate(self, action: str) -> None:
@@ -895,21 +1001,121 @@ def _number(value: Any) -> float | None:
     return float(value)
 
 
-def rspamd_check(raw: bytes, user: str, url: str | None = None) -> tuple[float, dict[str, float]] | None:
+# ----- the server that handed a message to the provider -----
+
+PRIVATE_NETWORKS = [ipaddress.ip_network(net) for net in (
+    "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16",
+    "fc00::/7", "fe80::/10", "::1/128",
+)]
+MAX_HOPS = 6
+# "from NAME (PTR [ADDRESS]) by SERVER". The sender chooses NAME and PTR, which
+# cannot contain spaces. The address directly before the closing bracket is the
+# one the server saw. Any other form counts as unclear.
+_HOP = re.compile(r"from (\S+) \((?:\S+ )?\[(?:IPv6:)?([0-9A-Fa-f:.]+)\]\) by (\S+)(?: .*)?")
+
+
+@dataclass(frozen=True)
+class Sender:
+    ip: str
+    helo: str | None
+    envelope: str | None  # "<>" stands for the empty sender of automatic replies
+
+
+def is_private(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    # Not is_global: documentation ranges stand for public addresses in tests.
+    return any(address in net for net in PRIVATE_NETWORKS if net.version == address.version)
+
+
+def host_in(host: str, domains: tuple[str, ...]) -> bool:
+    return any(host == d or host.endswith("." + d) for d in domains)
+
+
+def read_hop(value: str, domains: tuple[str, ...]) -> Sender | str:
+    """One Received header: the sender, "internal" or "unclear"."""
+    match = _HOP.fullmatch(" ".join(value.split(";")[0].split()))
+    try:
+        address = ipaddress.ip_address(match[2]) if match else None
+    except ValueError:
+        address = None
+    if address is None or not host_in(match[3].rstrip(".").lower(), domains):
+        return "unclear"
+    if is_private(address):
+        return "internal"
+    helo = match[1] if re.fullmatch(r"[A-Za-z0-9._:\[\]-]{1,255}", match[1]) else None
+    # A stranger can claim to be a server of the provider. To believe that would
+    # mean to trust the next header, which that stranger wrote.
+    if host_in(match[1].rstrip(".").lower(), domains):
+        return "unclear"
+    return Sender(str(address), helo, None)
+
+
+def sender_of(raw: bytes, domains: tuple[str, ...]) -> Sender | None:
+    """Who handed the message to the provider. None if that is not certain.
+
+    Only headers that the provider itself put on top are used.
+    """
+    if not domains:
+        return None
+    try:
+        headers = email.message_from_bytes(
+            re.split(rb"\r?\n\r?\n", raw, maxsplit=1)[0] + b"\r\n\r\n", policy=email.policy.compat32).items()
+    except Exception:  # noqa: BLE001 - hostile input
+        return None
+    envelope, hops = None, 0
+    for name, value in headers:
+        if name.lower() == "return-path" and envelope is None:
+            envelope = str(value).strip()
+        if name.lower() != "received":
+            continue
+        hop = read_hop(str(value), domains)
+        hops += 1
+        if isinstance(hop, Sender):
+            usable = re.fullmatch(r"<[!-;=?-~]{0,320}>", envelope or "")
+            return Sender(hop.ip, hop.helo, envelope if usable else None)
+        if hop == "unclear" or hops == MAX_HOPS:
+            return None
+    return None
+
+
+def arrived_at(head: bytes) -> datetime | None:
+    """Date of the newest Received header. The sender controls Date and all older ones."""
+    match = re.search(rb"^Received:((?:.*)(?:\n[ \t].*)*)", head, re.IGNORECASE | re.MULTILINE)
+    try:
+        when = parsedate_to_datetime(match[1].rpartition(b";")[2].decode("ascii").strip()) if match else None
+    except ValueError:
+        return None
+    return when.replace(tzinfo=timezone.utc) if when and when.tzinfo is None else when
+
+
+def rspamd_alive() -> bool:
+    try:
+        return requests.get(urljoin(RSPAMD_SCAN_URL, "/ping"), timeout=5).ok
+    except requests.RequestException:
+        return False
+
+
+def rspamd_check(
+    raw: bytes, user: str, url: str | None = None, sender: Sender | None = None
+) -> tuple[float, dict[str, float]] | None:
     """POST to /checkv2. Return the score and the points per symbol, or None on any error.
 
     `user` is the Bayes identity and must match the one used for training.
     `url` is only for the learning trial, which has a second Rspamd.
+    `sender` enables SPF and the blocklists for the sending server.
 
     Symbol details are dropped, because they can contain addresses and domains.
 
-    Sends no SMTP envelope, because after delivery it is unknown. The login or
+    Never sends a recipient, because after delivery it is unknown. The login or
     the To header in its place cost regular mail points: "forged recipient" for
     aliases and lists, "broken headers" for a login that is not an address.
     """
+    headers: dict[str, Any] = identity_header(user)
+    if sender:
+        found = {"IP": sender.ip, "Helo": sender.helo, "From": sender.envelope}
+        headers.update({name: value for name, value in found.items() if value})
     try:
         resp = requests.post(
-            url or RSPAMD_SCAN_URL, data=raw, headers=identity_header(user), timeout=HTTP_TIMEOUT
+            url or RSPAMD_SCAN_URL, data=raw, headers=headers, timeout=HTTP_TIMEOUT
         )
         resp.raise_for_status()
         data = resp.json()
@@ -1097,8 +1303,8 @@ def ensure_folders(
     # user's mailbox (we hit this exact problem during initial setup).
     # We only auto-create the filter-specific training folders.
     #
-    # Observation reads the inbox and nothing else, so no other folder has to
-    # exist and none is created.
+    # Observation creates nothing and needs only the inbox. Without a spam
+    # folder `observe` warns.
     REQUIRED: tuple[str, ...] = ("inbox", "junk", "trash")
     AUTO_CREATE: tuple[str, ...] = ("spam_train", "trained_spam", "ham_train", "trained_ham")
     if not policy.mailbox_writes:
@@ -1197,6 +1403,12 @@ def parse_envelope(raw: bytes) -> tuple[str | None, str, str]:
         return (None, "", "")
 
 
+def header_digest(raw: bytes) -> str:
+    """Key of a message in `observations`. Also takes the header alone."""
+    end = raw.find(b"\r\n\r\n")
+    return hashlib.sha256(raw if end < 0 else raw[:end + 4]).hexdigest()
+
+
 def _internaldate_ts(data: dict) -> int | None:
     """Convert an IMAP FETCH INTERNALDATE value to a unix timestamp.
     IMAPClient yields it as a datetime; return None when absent or unparseable."""
@@ -1230,6 +1442,8 @@ class AccountState:
     last_junk_poll: float = 0.0
     last_retention: float = 0.0
     scan_fail_streak: int = 0
+    rspamd_down: bool = False
+    junk_missing: bool = False
 
 
 def _kw(flags: tuple[bytes, ...] | list[bytes]) -> set[str]:
@@ -1370,9 +1584,8 @@ def scan_inbox(
     fmap: dict[str, str],
     state: "AccountState | None" = None,
 ) -> None:
-    uv = select_with_uidvalidity_check(
-        client, db, fmap["inbox"], log, readonly=not acc.policy.mailbox_writes
-    )
+    """Score and act on new mail in the active modes. Observation uses `observe`."""
+    uv = select_with_uidvalidity_check(client, db, fmap["inbox"], log)
     # High-water UID bookmark: the filter never scans mail that already
     # existed when it first saw this (folder, uidvalidity). The first
     # pass per uv records the current max UID and returns without
@@ -1459,8 +1672,7 @@ def scan_inbox(
             # *seen*; gating this on `uid in unseen` would silently drop
             # the most common ham signal. prior_folder flips to inbox
             # after the upsert above, so this branch fires only once.
-            # Observation takes no feedback and scores the message instead.
-            reverted = acc.policy.learn and prior_folder == fmap["junk"]
+            reverted = prior_folder == fmap["junk"]
             if reverted:
                 if NOTJUNK_KEYWORD in flags:
                     # User intent confirmed by $NotJunk keyword skips grace.
@@ -1474,6 +1686,10 @@ def scan_inbox(
 
             # Skip scoring on already-scored messages (avoid duplicate moves).
             if prior is not None and prior["our_score"] is not None:
+                continue
+            # An active mode does not act on what observation has seen. The
+            # search above can return the last such message once more.
+            if db.was_observed(header_digest(raw)):
                 continue
             # Only score unseen messages on first appearance.
             if uid not in unseen:
@@ -1510,10 +1726,6 @@ def scan_inbox(
 
             # Over threshold: act according to mode.
             match acc.mode:
-                case "shadow":
-                    log.info("[shadow] would flag %s score=%.2f subj=%r", msgid, score, subject[:80])
-                    with db.tx():
-                        db.update_message(msgid, our_action="shadow")
                 case "flag":
                     client.add_flags(uid, [b"\\Flagged"])
                     log.info("[flag] flagged %s score=%.2f", msgid, score)
@@ -1541,6 +1753,102 @@ def scan_inbox(
         new_max = max(candidates)
         with db.tx():
             db.set_scan_bookmark(fmap["inbox"], uv, new_max)
+
+
+def observe(
+    client: IMAPClient, db: Db, log: logging.Logger, acc: Account, fmap: dict[str, str], state: AccountState
+) -> None:
+    """One pass of observation: new mail in the inbox, then in the spam folder.
+
+    Everything found is recorded before it is scored. So mail that the user
+    moves while Rspamd is down still counts as seen in the inbox.
+    """
+    state.rspamd_down = False
+    observe_folder(client, db, log, acc, fmap["inbox"], state, junk=False)
+    with db.tx():
+        db.mark_hour()
+    try:
+        client.select_folder(fmap["junk"], readonly=True)
+    except IMAPClientAbortError:
+        raise
+    except IMAPClientError:
+        if not state.junk_missing:
+            log.warning("no spam folder %r: what the user sorts out stays unknown", fmap["junk"])
+        state.junk_missing = True
+        return
+    observe_folder(client, db, log, acc, fmap["junk"], state, junk=True)
+
+
+def observe_folder(
+    client: IMAPClient, db: Db, log: logging.Logger, acc: Account, folder: str, state: AccountState, *, junk: bool
+) -> None:
+    uv = select_with_uidvalidity_check(client, db, folder, log, readonly=True)
+    bookmark = db.get_scan_bookmark(folder, uv)
+    if bookmark is None:
+        # Mail from before the observation is left alone.
+        existing = client.search(["ALL"])
+        with db.tx():
+            db.set_scan_bookmark(folder, uv, max(existing, default=0))
+        log.info("observing %s from now on, %d older messages are left out", folder, len(existing))
+        return
+    # The server returns the highest UID even if it is below the range.
+    new = sorted(uid for uid in client.search(["UID", f"{bookmark + 1}:*"]) if uid > bookmark)
+    for start in range(0, len(new), SCAN_FETCH_CHUNK):
+        chunk = new[start : start + SCAN_FETCH_CHUNK]
+        fetched = client.fetch(chunk, [b"BODY.PEEK[HEADER]", b"RFC822.SIZE", b"INTERNALDATE"])
+        now = int(time.time())
+        with db.tx():
+            for uid, data in sorted(fetched.items()):
+                head = data.get(b"BODY[HEADER]")
+                if not head:
+                    continue
+                received = arrived_at(head)
+                arrived = int(received.timestamp()) if received else _internaldate_ts(data) or now
+                arrived = min(arrived, now)
+                direct = True if now - arrived <= DIRECT_TO_JUNK_S else None
+                db.observe_mail(
+                    header_digest(head), uv, uid, arrived, junk=junk,
+                    provider=direct if junk else False, too_large=(data.get(b"RFC822.SIZE") or 0) > MAX_FETCH_BYTES,
+                )
+            db.set_scan_bookmark(folder, uv, chunk[-1])
+    if new:
+        log.info("%d new message(s) in %s", len(new), folder)
+    for row in db.unscored_mail(uv, junk):
+        if SHUTDOWN.is_set() or state.rspamd_down:
+            return
+        score_observed(client, db, log, acc, row["mail"], row["uid"], state)
+
+
+def score_observed(
+    client: IMAPClient, db: Db, log: logging.Logger, acc: Account, mail: str, uid: int, state: AccountState
+) -> None:
+    """Score one message with and without the sending server, both or none."""
+    raw = client.fetch([uid], [b"BODY.PEEK[]"]).get(uid, {}).get(b"BODY[]")
+    if not raw:
+        return  # moved or deleted meanwhile
+    sender = sender_of(raw, acc.provider_domains)
+    plain = rspamd_check(raw, acc.identity)
+    second = rspamd_check(raw, acc.identity, sender=sender) if plain and sender else None
+    if plain is None or (sender and second is None):
+        if not rspamd_alive():
+            # Costs no try. The next pass starts here again.
+            state.rspamd_down = True
+            log.warning("Rspamd does not answer, scoring is made up for later")
+            return
+        with db.tx():
+            db.conn.execute(
+                "UPDATE observations SET tries=tries+1 WHERE account=? AND mail=?", (db.account, mail))
+        log.warning("a message could not be scored")
+        return
+    fields: dict[str, Any] = {
+        "scored_at": int(time.time()), "score": plain[0], "symbols": json.dumps(plain[1]),
+        "sender_known": sender is not None,
+    }
+    if sender and second:
+        fields |= {"null_sender": sender.envelope == "<>", "sender_score": second[0],
+                   "sender_symbols": json.dumps(second[1])}
+    with db.tx():
+        db.update_observation(mail, **fields)
 
 
 def execute_due_moves(client: IMAPClient, db: Db, log: logging.Logger, acc: Account, fmap: dict[str, str]) -> None:
@@ -2053,6 +2361,7 @@ def _run_account(acc: Account, db: Db) -> None:
                     "detected by the %ds poll, not instant push",
                     acc.imap_host, poll_s)
             backoff = RECONNECT_MIN_BACKOFF
+            state.junk_missing = False
 
             while not SHUTDOWN.is_set():
                 heartbeat()
@@ -2066,7 +2375,10 @@ def _run_account(acc: Account, db: Db) -> None:
                     if SHUTDOWN.is_set():
                         break
 
-                scan_inbox(client, db, log, acc, acc.folder_map, state)
+                if policy.mailbox_writes:
+                    scan_inbox(client, db, log, acc, acc.folder_map, state)
+                else:
+                    observe(client, db, log, acc, acc.folder_map, state)
                 if SHUTDOWN.is_set():
                     break
                 if policy.mailbox_writes:
@@ -2102,6 +2414,7 @@ def _run_account(acc: Account, db: Db) -> None:
                         cleared = db.prune_stale_pending_learn(stale_pending_window)
                         ev = db.prune_events()
                         ms = db.prune_messages(msg_window)
+                        db.prune_observations()
                     if cleared or ev or ms:
                         log.info(
                             "pruned events=%d messages=%d stale_pending=%d",

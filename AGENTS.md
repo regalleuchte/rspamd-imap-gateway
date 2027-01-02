@@ -65,7 +65,7 @@ docker compose -f integration/compose.yml down -v
 | Path | Content |
 | --- | --- |
 | `filter/filter.py` | Service: configuration, policy, read-only client, SQLite state, scan loop, moves, training, retention |
-| `filter/evaluate.py` | Evaluation and inventory CLI, reads only, prints no message content |
+| `filter/evaluate.py` | Evaluation, inventory and review CLI, reads only, prints no message content |
 | `filter/learning_trial.py` | Measures on exported mail whether training would help, touches no mailbox |
 | `filter/bootstrap_train.py` | Training CLI, shares helpers with the service |
 | `filter/dashboard.py` | Inherited optional web UI, out of scope until M6 |

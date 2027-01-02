@@ -42,7 +42,7 @@ The same harmless message in different situations, without DNS. The default thre
 | Read receipt address | Shown with 0 points. |
 | DKIM, DMARC success by signature, content, links, Bayes, fuzzy, blocklists for addresses in `Received` headers | Work as usual. |
 
-M3 has to show which `Received` header of a provider names the real sender. Only then can the first group return.
+With `provider_domains` the first group except HELO and host name patterns also runs, see [observation](03-OBSERVATION-PILOT.md#run-3--real-account). This applies to observation and to `evaluate files --provider-domain`, not to `flag` and `move`.
 
 ### External lookups
 
