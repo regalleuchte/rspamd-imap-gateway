@@ -105,7 +105,7 @@ def reach(host, port):
         return True
     except OSError:
         return False
-targets = [("rspamd", 11333), ("rspamd", 11334), ("redis", 6379), ("unbound", 53), ("maps.rspamd.com", 443), ("157.180.118.77", 443)]
+targets = [("rspamd", 11332), ("rspamd", 11333), ("rspamd", 11334), ("redis", 6379), ("unbound", 53), ("maps.rspamd.com", 443), ("157.180.118.77", 443)]
 print(json.dumps([f"{h}:{p}" for h, p in targets if reach(h, p)]))
 """
 
