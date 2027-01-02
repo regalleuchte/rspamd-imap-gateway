@@ -167,7 +167,33 @@ Delete the exported mail and `secrets/accounts.yml` if they are no longer needed
 
 ## Results
 
-Not measured yet. Record versions, sample sizes and the two tables, without personal data.
+Measured on 2027-01-02 with Rspamd 4.3.4, Redis 8.8.6 and `DNS_MODE=recursive` on amd64. The mail came from one mailbox: 1,045 wanted messages and 85 spam messages, exported with two programs. In a sample of 11 messages both had left the content unchanged. Most of the spam had been sorted by hand, so nearly all of it counts as missed by the provider.
+
+**Run 1, without training.** 1,000 wanted messages were sampled. The first threshold within the limit is 9.
+
+| Threshold | False alarms in 1,000 ham | Detected of 85 spam |
+| --- | --- | --- |
+| 6 | 21 (2.1%) | 16 (18.8%) |
+| 8 | 8 (0.8%) | 13 (15.3%) |
+| 9 | 0 | 10 (11.8%) |
+
+The provider had marked 8 of the 85 spam messages and none of the wanted ones with `X-GEM-Spam-Flag: YES`. Run 1 is below the limit of 20%.
+
+**Learning trial.** One run, no message left out. Best threshold 6, without a false alarm.
+
+| | Untrained | Trained | Spam tested | Ham tested |
+| --- | --- | --- | --- | --- |
+| By time, 42 spam learned | 14.0% | 27.9% | 43 | 523 |
+| In turns, about 67 spam learned | 11.8% | 28.2% | 85 | 1,045 |
+| Control with meaningless labels | 14.0% | 20.9% | 43 | 523 |
+
+- **Result that counts: 27.9%.** By the limits set in advance: collect 200 spam messages and repeat.
+- With 95% confidence the true rate is between 17% and 43% by time, and between 20% and 39% in turns. 50% is not reached in either case.
+- The control stayed within its margin, but detected 3 messages more than no training. So a part of the gain is not knowledge about spam.
+- More spam to learn from made no visible difference between the two methods. They differ in more than that, so this is only a hint.
+- Together, the provider's mark and the trained filter cover 15 of 43 and 31 of 85 spam messages, about 35%.
+
+Run 2 has not taken place.
 
 | Question about the provider | Answer |
 | --- | --- |
