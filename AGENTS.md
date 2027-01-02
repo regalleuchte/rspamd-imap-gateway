@@ -66,6 +66,7 @@ docker compose -f integration/compose.yml down -v
 | --- | --- |
 | `filter/filter.py` | Service: configuration, policy, read-only client, SQLite state, scan loop, moves, training, retention |
 | `filter/evaluate.py` | Evaluation and inventory CLI, reads only, prints no message content |
+| `filter/learning_trial.py` | Measures on exported mail whether training would help, touches no mailbox |
 | `filter/bootstrap_train.py` | Training CLI, shares helpers with the service |
 | `filter/dashboard.py` | Inherited optional web UI, out of scope until M6 |
 | `rspamd/local.d/` | Rspamd profile, mounted as is by both Compose files |
@@ -83,7 +84,7 @@ docker compose -f integration/compose.yml down -v
 - In the Bayes classifier `expire = 0` deletes tokens. `-1` keeps them.
 - Rspamd resolves the name of its DNS server once at start.
 - Rspamd keeps recent results with addresses in Redis and in `rspamd.history`, and logs recipients at level `info`.
-- Bayes stays silent below 200 learned messages per class.
+- Bayes stays silent below 200 learned messages per class. Above that Rspamd declines to learn what it is already 95% sure about.
 
 ## Completion
 

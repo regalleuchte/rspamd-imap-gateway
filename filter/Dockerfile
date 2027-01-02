@@ -16,7 +16,7 @@ RUN apt-get update \
 COPY requirements.txt .
 RUN pip install -r requirements.txt
 
-COPY filter.py evaluate.py bootstrap_train.py dashboard.py favicon.png ./
+COPY filter.py evaluate.py learning_trial.py bootstrap_train.py dashboard.py favicon.png ./
 
 # Read-only web dashboard; disabled by default. Operator opts in by
 # setting DASHBOARD_USER + DASHBOARD_PASSWORD.

@@ -2,7 +2,7 @@
 
 **Goal** — Run a small, self-hosted post-delivery spam filter on Linux for existing IMAP accounts. A user should be able to inspect decisions and correct mistakes from an ordinary mail client. Support for one provider must not shape the protocol model.
 
-**Current state** — Development baseline. M1 and M2 are done: `shadow` is read-only, and each score belongs to its message. The tools for M3 are ready, its runs by the operator are next. Everything else still behaves as described in [BASELINE.md](docs/BASELINE.md). Check off work only when its tests and documentation are in the repository.
+**Current state** — Development baseline. M1 and M2 are done: `shadow` is read-only, and each score belongs to its message. M3 has measured exported mail: 12% of the spam is detected without training and 28% with a small trained model, each without false alarms. The goal is 50%. The maintainer decides how to go on. Everything else still behaves as described in [BASELINE.md](docs/BASELINE.md). Check off work only when its tests and documentation are in the repository.
 
 **Order** — Work from top to bottom. M1 and M2 make observation safe and its scores meaningful. M3 then answers on real mail whether the approach is worth the remaining effort. Everything that changes a mailbox comes after that.
 

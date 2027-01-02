@@ -895,10 +895,11 @@ def _number(value: Any) -> float | None:
     return float(value)
 
 
-def rspamd_check(raw: bytes, user: str) -> tuple[float, dict[str, float]] | None:
+def rspamd_check(raw: bytes, user: str, url: str | None = None) -> tuple[float, dict[str, float]] | None:
     """POST to /checkv2. Return the score and the points per symbol, or None on any error.
 
     `user` is the Bayes identity and must match the one used for training.
+    `url` is only for the learning trial, which has a second Rspamd.
 
     Symbol details are dropped, because they can contain addresses and domains.
 
@@ -908,7 +909,7 @@ def rspamd_check(raw: bytes, user: str) -> tuple[float, dict[str, float]] | None
     """
     try:
         resp = requests.post(
-            RSPAMD_SCAN_URL, data=raw, headers=identity_header(user), timeout=HTTP_TIMEOUT
+            url or RSPAMD_SCAN_URL, data=raw, headers=identity_header(user), timeout=HTTP_TIMEOUT
         )
         resp.raise_for_status()
         data = resp.json()

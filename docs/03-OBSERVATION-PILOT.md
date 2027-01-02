@@ -23,11 +23,11 @@ Accounts in `flag` or `move` mode are refused. The controller of Rspamd is off. 
 2. Build and start the scoring services:
 
    ```sh
-   docker compose build
+   docker compose --profile '*' build
    docker compose up -d --wait
    ```
 
-   Repeat both after every update of the repository.
+   Repeat both after every update of the repository. Without the profile option the first command leaves out `evaluate`, `account` and `gateway`, which would then keep running old code.
 
 Settings are optional and listed in [.env.example](../.env.example).
 
@@ -93,6 +93,33 @@ On Linux the container reads the files as user 99 and group 100. Group 100 is `u
 
 Only after run 2 went well, and only if the operator wants to. Use the same commands. Leave out `--show-names` if the output will be shared.
 
+## Learning trial
+
+Run 1 measures Rspamd without training. If the result is below the limits, the learning trial shows whether training would change that. It uses the same exported mail and touches no mailbox. At least 30 messages per class must be left to learn from, so 60 spam messages are the minimum.
+
+```sh
+docker compose run --rm trial --provider-flag HEADER ham spam
+docker compose --profile trial rm -sf trial-rspamd trial-redis
+```
+
+`HEADER` is the header in which the provider marks spam with `YES`. Leave the option out if there is none.
+
+- A separate Rspamd learns a part of the messages and judges the others. It has no internet access. What it learned is kept in memory only and is gone after the second command. The Rspamd of the pilot supplies the score without training and learns nothing.
+- **By time:** the older half teaches, the newer half is judged. Age comes from the newest `Received` header, because the sender controls `Date`.
+- **In turns:** four fifths teach, the last fifth is judged, five times. Each message is judged once. Similar messages of one wave can be on both sides, so this result can be too good.
+- **The worse of both results counts**, with the lowest threshold that allows at most 1 false alarm in 500.
+- **Control:** the same with meaningless labels. If that detects much more spam than no training, the measurement is void.
+- The score after training is the score without training plus the points of `BAYES_SPAM` or `BAYES_HAM` with the default weights.
+- Nothing is reported if a message could not be scored or too little was learned.
+
+| Result that counts | Consequence |
+| --- | --- |
+| At least 50% | Continue, with training earlier in the roadmap |
+| 20% to 50% | Collect 200 spam messages and repeat |
+| Below 20% | Recommend to end the project |
+
+These limits were set before the first run.
+
 ## Read the report
 
 - **Threshold table.** In `ham` every hit is a false alarm. In the spam folders every hit is a detection.
@@ -140,7 +167,33 @@ Delete the exported mail and `secrets/accounts.yml` if they are no longer needed
 
 ## Results
 
-Not measured yet. Record versions, sample sizes and the two tables, without personal data.
+Measured on 2027-01-02 with Rspamd 4.3.4, Redis 8.8.6 and `DNS_MODE=recursive` on amd64. The mail came from one mailbox: 1,045 wanted messages and 85 spam messages, exported with two programs. In a sample of 11 messages both had left the content unchanged. Most of the spam had been sorted by hand, so nearly all of it counts as missed by the provider.
+
+**Run 1, without training.** 1,000 wanted messages were sampled. The first threshold within the limit is 9.
+
+| Threshold | False alarms in 1,000 ham | Detected of 85 spam |
+| --- | --- | --- |
+| 6 | 21 (2.1%) | 16 (18.8%) |
+| 8 | 8 (0.8%) | 13 (15.3%) |
+| 9 | 0 | 10 (11.8%) |
+
+The provider had marked 8 of the 85 spam messages and none of the wanted ones with `X-GEM-Spam-Flag: YES`. Run 1 is below the limit of 20%.
+
+**Learning trial.** One run, no message left out. Best threshold 6, without a false alarm.
+
+| | Untrained | Trained | Spam tested | Ham tested |
+| --- | --- | --- | --- | --- |
+| By time, 42 spam learned | 14.0% | 27.9% | 43 | 523 |
+| In turns, about 67 spam learned | 11.8% | 28.2% | 85 | 1,045 |
+| Control with meaningless labels | 14.0% | 20.9% | 43 | 523 |
+
+- **Result that counts: 27.9%.** By the limits set in advance: collect 200 spam messages and repeat.
+- With 95% confidence the true rate is between 17% and 43% by time, and between 20% and 39% in turns. 50% is not reached in either case.
+- The control stayed within its margin, but detected 3 messages more than no training. So a part of the gain is not knowledge about spam.
+- More spam to learn from made no visible difference between the two methods. They differ in more than that, so this is only a hint.
+- Together, the provider's mark and the trained filter cover 15 of 43 and 31 of 85 spam messages, about 35%.
+
+Run 2 has not taken place.
 
 | Question about the provider | Answer |
 | --- | --- |

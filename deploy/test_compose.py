@@ -10,6 +10,7 @@ separate project with their own volumes, which are removed afterwards.
 
 import json
 import os
+import random
 import re
 import subprocess
 from pathlib import Path
@@ -195,6 +196,68 @@ def test_dns_survives_a_new_resolver_container(pilot):
     finally:
         subprocess.run(["docker", "rm", "-f", other], capture_output=True)
         pilot.ok("up", "-d", "--wait", "--no-deps", "unbound")
+
+
+# ----- learning trial -------------------------------------------------------
+
+SPAM = "loan winner bonus payout casino discount click exclusive bitcoin yield guaranteed parcel verify locked urgent".split()
+HAM = "minutes meeting thursday attached invoice family garden holiday school club appointment heating birthday photos bicycle".split()
+
+
+def write_mail(pilot, folder, spam_words, ham_words, n=90):
+    rng = random.Random(4)
+    for name, words in (("ham", ham_words), ("spam", spam_words)):
+        (pilot.mail / folder / name).mkdir(parents=True)
+        for i in range(n):
+            arrived = f"Received: from mx.example.com by mx.example.org; {i % 28 + 1} {('Jan', 'Feb', 'Mar', 'Apr')[i // 28]} 2026 12:00:00 +0000\r\n"
+            body = " ".join(rng.choices(words, k=60))
+            (pilot.mail / folder / name / f"{i}.eml").write_text(mail(f"Note {name} {i}", arrived, body), newline="")
+
+
+def outcome(pilot, folder, **kwargs):
+    done = pilot("run", "--rm", "-T", "trial", f"{folder}/ham", f"{folder}/spam", timeout=600)
+    rates = dict(re.findall(r"^(by time|in turns|control) +[\d.]+% +([\d.]+)% ", done.stdout, re.MULTILINE))
+    return done, {name: float(rate) for name, rate in rates.items()}
+
+
+@pytest.fixture(scope="module")
+def trial(pilot):
+    write_mail(pilot, "different", SPAM, HAM)
+    write_mail(pilot, "same", HAM, HAM)
+    pilot.ok("up", "-d", "--wait", "trial-rspamd")
+    yield pilot
+    pilot.ok("rm", "-sfv", "trial-rspamd", "trial-redis")
+
+
+def test_training_separates_different_mail(trial):
+    done, rates = outcome(trial, "different")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert rates["by time"] >= 90 and rates["in turns"] >= 90 and rates["control"] <= 10, done.stdout
+    assert re.search(r"^by time +45 +45 +0 +90$", done.stdout, re.MULTILINE), done.stdout
+
+
+def test_training_cannot_separate_equal_mail(trial):
+    done, rates = outcome(trial, "same")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert max(rates.values()) <= 20, done.stdout
+
+
+def test_trial_is_isolated_and_the_pilot_learns_nothing(trial):
+    targets = [("rspamd", 11333), ("rspamd", 11334), ("redis", 6379), ("trial-rspamd", 11333), ("trial-rspamd", 11334),
+               ("trial-redis", 6379), ("157.180.118.77", 443)]
+    reach = REACH.replace(re.search(r"targets = .*", REACH)[0], f"targets = {targets}")
+    assert json.loads(trial.python("trial", reach)) == [
+        "rspamd:11333", "trial-rspamd:11333", "trial-rspamd:11334", "trial-redis:6379"]
+    assert json.loads(trial.python("evaluate", reach)) == ["rspamd:11333"]
+    for service in ("trial-rspamd", "trial-redis"):
+        assert trial("exec", "-T", service, "timeout", "3", "bash" if "rspamd" in service else "sh", "-c",
+                     "exec 3<>/dev/tcp/157.180.118.77/443" if "rspamd" in service else "nc -z -w 2 157.180.118.77 443",
+                     ).returncode != 0
+    learned = trial.ok("exec", "-T", "trial-redis", "redis-cli", "--scan").split()
+    assert any(key.startswith("RS") for key in learned)  # control
+    assert not [key for key in trial.ok("exec", "-T", "redis", "redis-cli", "--scan").split() if key.startswith("RS")]
+    config = json.loads(trial.ok("config", "--format", "json"))["services"]
+    assert not [v for v in config["trial-redis"].get("volumes", []) + config["trial-rspamd"]["volumes"] if v["type"] == "volume"]
 
 
 # ----- privacy --------------------------------------------------------------

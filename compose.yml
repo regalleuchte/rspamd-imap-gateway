@@ -56,7 +56,7 @@ services:
     restart: "no"
     entrypoint: [python, /app/evaluate.py, files]
     working_dir: /mail
-    volumes:
+    volumes: &mail
       - type: bind
         source: ${MAIL_DIR:-./local/mail}
         target: /mail
@@ -64,7 +64,7 @@ services:
         bind: {create_host_path: false}
     networks: [scan]
 
-  rspamd:
+  rspamd: &rspamd
     <<: *defaults
     image: rspamd/rspamd:4.3.4@sha256:c153d32e63c872db3541c666edc5768b95c3b9a0585264126fd45e9bf8915cf8
     depends_on:
@@ -83,7 +83,7 @@ services:
       retries: 12
     networks: [scan, store, dns, lookups]
 
-  redis:
+  redis: &redis
     <<: *defaults
     image: redis:8.8.6-alpine@sha256:4b830f6ad71812b89ad3b7763b41db50258020b466deed3be33cfd60b40a0180
     user: redis
@@ -108,11 +108,52 @@ services:
         ipv4_address: ${DNS_NET:-172.30.53}.2
       lookups:
 
+  # Learning trial with exported mail: run --rm trial HAM SPAM
+  # Its own Rspamd learns, without internet. What it learned is only in memory.
+  trial:
+    <<: *gateway
+    profiles: [trial]
+    restart: "no"
+    entrypoint: [python, /app/learning_trial.py]
+    working_dir: /mail
+    depends_on:
+      rspamd: {condition: service_healthy}
+      trial-rspamd: {condition: service_healthy}
+    environment:
+      <<: *environment
+      TRIAL_SCAN_URL: http://trial-rspamd:11333/checkv2
+      RSPAMD_LEARN_URL: http://trial-rspamd:11334
+      TRIAL_REDIS: trial-redis:6379
+      # Not a secret. Only this container can reach the port.
+      RSPAMD_PASSWORD: trial
+    volumes: *mail
+    networks: [scan, trial]
+
+  trial-rspamd:
+    <<: *rspamd
+    profiles: [trial]
+    depends_on:
+      trial-redis: {condition: service_healthy}
+    volumes:
+      - ./rspamd/local.d:/etc/rspamd/local.d:ro
+      - ./deploy/trial:/etc/rspamd/override.d:ro
+    tmpfs: [/tmp, "/var/lib/rspamd:uid=11333,gid=11333"]
+    networks: [trial]
+
+  trial-redis:
+    <<: *redis
+    profiles: [trial]
+    command: [redis-server, --save, "", --appendonly, "no", --maxmemory, 1gb, --maxmemory-policy, noeviction]
+    volumes: []
+    tmpfs: [/data]
+    networks: [trial]
+
 networks:
   imap:
   lookups:
   scan: {internal: true}
   store: {internal: true}
+  trial: {internal: true}
   dns:
     internal: true
     ipam:
