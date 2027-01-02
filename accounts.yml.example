@@ -1,9 +1,13 @@
 # Copy to secrets/accounts.yml for the observation pilot, see
 # docs/03-OBSERVATION-PILOT.md. Never enter real credentials in this example.
-# shadow (the default) only reads the inbox and scores new mail. It ignores the
+# shadow (the default) only reads inbox and spam folder and scores new mail. It ignores the
 # learning and retention settings below. ssl: false is rejected in every mode.
 # Retention is off by default. Values above 0 move old mail to Trash in flag
 # and move, where the provider may delete it.
+# provider_domains names the domain of the provider's mail servers, as it stands
+# after "by" in the first Received line of a message. Observation then also
+# scores with the address of the server that sent the message. Leave it out if
+# unsure.
 # Each account has its own Bayes model, selected by its login. If two accounts
 # have the same login, set a different bayes_user for one of them. To share one
 # model on purpose, set the same bayes_user on each account.
@@ -15,6 +19,7 @@ accounts:
     user: user@example.org
     password: "EXAMPLE_ONLY"
     mode: shadow
+    provider_domains: [mx.example.org]
     learn_from_moves: false
     junk_retention_days: 0
     trained_retention_days: 0

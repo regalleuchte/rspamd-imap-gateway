@@ -85,7 +85,7 @@ def mail(subject="Minutes", headers="", body="See you at the meeting on Thursday
 def test_images_are_pinned_and_no_port_is_published(pilot):
     config = json.loads(pilot.ok("config", "--format", "json"))
     for name, service in config["services"].items():
-        assert "ports" not in service and "network_mode" not in service, name
+        assert "ports" not in service and service.get("network_mode", "none") == "none", name
         assert "build" in service or re.search(r":[\d.]+[\w.-]*@sha256:[0-9a-f]{64}$", service["image"]), name
         assert service["read_only"] and service["cap_drop"] == ["ALL"], name
     for dockerfile in ("filter/Dockerfile", "deploy/unbound/Dockerfile"):
@@ -160,8 +160,18 @@ def test_observation_starts_without_a_controller_password(pilot):
     try:
         out = pilot.ok("logs", "gateway")
         assert "observation only" in out and "connection error" in out  # imap.invalid
+        running = pilot.ok("run", "--rm", "-T", "review", "a")
     finally:
         pilot.ok("rm", "-sf", "gateway")
+    # The database opens read-only while the service runs and after it has stopped.
+    for out in (running, pilot.ok("run", "--rm", "-T", "review", "a")):
+        assert "Recorded so far: 0 messages" in out and "No result yet" in out
+    assert pilot("run", "--rm", "-T", "review", "b").returncode == 2
+
+
+def test_review_has_no_network_and_no_credentials(pilot):
+    assert json.loads(pilot.python("review", REACH)) == []
+    assert pilot.python("review", "import os; print(os.path.exists('/run/secrets'))").strip() == "False"
 
 
 @pytest.mark.parametrize("command", [("gateway",), ("account", "account", "a", "INBOX")])
