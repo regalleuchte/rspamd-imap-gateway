@@ -62,6 +62,7 @@ Add new entries at the end. State the reason and what it costs.
 | 2027-01-01 | Switch off history, controller and detailed logs of Rspamd in the pilot | They would store subjects, addresses and link domains. Moved forward from M6. Troubleshooting needs a temporary change of the log level. |
 | 2027-01-01 | Ask the host's resolver by default, resolve recursively on request | Some networks block all other DNS servers. Blocklists may refuse the host's resolver, which the evaluation reports. |
 | 2027-01-01 | Give the resolver a fixed internal address | Rspamd resolves its name once at start and kept asking the old address. The small subnet can be changed. |
+| 2027-01-02 | Refuse scan requests that name a file | Rspamd allows them by default, so any client of the scan port could have files of its container read. The service always sends the message itself. |
 
 Known deviation: `flag` and `move` still learn from moves between Inbox and Junk, against the decision above. `learn_from_moves` also controls the training folders. Both are separated in M5.
 
