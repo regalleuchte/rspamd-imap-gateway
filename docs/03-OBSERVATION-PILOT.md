@@ -23,11 +23,11 @@ Accounts in `flag` or `move` mode are refused. The controller of Rspamd is off. 
 2. Build and start the scoring services:
 
    ```sh
-   docker compose build
+   docker compose --profile '*' build
    docker compose up -d --wait
    ```
 
-   Repeat both after every update of the repository.
+   Repeat both after every update of the repository. Without the profile option the first command leaves out `evaluate`, `account` and `gateway`, which would then keep running old code.
 
 Settings are optional and listed in [.env.example](../.env.example).
 
