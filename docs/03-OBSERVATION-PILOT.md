@@ -13,7 +13,8 @@ The tools are ready and tested with synthetic mail. The runs below belong to the
 | `rspamd`, `redis`, `unbound` | Scoring, started with `up` | Rspamd: internet. Redis: Rspamd only. |
 | `evaluate` | Scores exported `.eml` files. Sees no credentials. | Rspamd only |
 | `account` | Scores or inspects IMAP folders once | IMAP server, Rspamd |
-| `gateway` | Watches the inbox in `shadow` mode | IMAP server, Rspamd |
+| `gateway` | Watches inbox and spam folder in `shadow` mode | IMAP server, Rspamd |
+| `review` | Shows what `gateway` recorded | Nothing |
 
 Accounts in `flag` or `move` mode are refused. The controller of Rspamd is off. Rspamd stores no history and logs errors only, because both would contain subjects, addresses or link domains.
 
@@ -27,7 +28,7 @@ Accounts in `flag` or `move` mode are refused. The controller of Rspamd is off. 
    docker compose up -d --wait
    ```
 
-   Repeat both after every update of the repository. Without the profile option the first command leaves out `evaluate`, `account` and `gateway`, which would then keep running old code.
+   Repeat both after every update of the repository. Without the profile option the first command leaves out `evaluate`, `account`, `gateway` and `review`, which would then keep running old code.
 
 Settings are optional and listed in [.env.example](../.env.example).
 
@@ -55,11 +56,13 @@ Settings are optional and listed in [.env.example](../.env.example).
    MAIL_DIR=~/mail-export docker compose run --rm evaluate --limit 1000 ham spam-caught spam-missed
    ```
 
+   With `--provider-domain DOMAIN` after `evaluate` every message is scored twice, without and with the address of the server that sent it. `DOMAIN` is explained in run 2. Both variants stand side by side.
+
 On Linux the container reads the files as user 99 and group 100. Group 100 is `users` on Debian. If the report counts every message as failed, the files are probably private to their owner. If they belong to group 100, `chmod -R g+rX FOLDER` is enough. Use a folder that other people cannot open, and delete it after the evaluation.
 
 ## Run 2 · Disposable account
 
-1. Copy [accounts.yml.example](../accounts.yml.example) to `secrets/accounts.yml` and enter the account. Only user 99 may read the file. Group 100 gets no access, because on Debian it contains ordinary users:
+1. Copy [accounts.yml.example](../accounts.yml.example) to `secrets/accounts.yml` and enter the account. Set `provider_domains` to the domain of the server named after `by` in the first `Received` line of a message. Only user 99 may read the file. Group 100 gets no access, because on Debian it contains ordinary users:
 
    ```sh
    mkdir -p -m 700 secrets
@@ -70,28 +73,89 @@ On Linux the container reads the files as user 99 and group 100. Group 100 is `u
    ```
 
 2. Send a few harmless messages to the account from another provider. Leave some unread.
-3. Take the inventory. `--provider-domain` is the domain of the server named after `by` in the first `Received` line of a message:
+3. Take the inventory. `DOMAIN` is the same as in `provider_domains`:
 
    ```sh
    docker compose run --rm account inspect NAME --show-names --provider-domain DOMAIN
    ```
 
-4. Start observing and wait a few minutes. The second command counts what happened, `scan` stands for a scored message:
+4. Start observing and wait a few minutes. The line `Recorded so far` of the second command counts messages and scores:
 
    ```sh
    docker compose --profile observe up -d
-   docker compose exec gateway python -c "import sqlite3; print(*sqlite3.connect('/state/spamfilter.db').execute('SELECT event, COUNT(*) FROM events GROUP BY event'), sep='\n')"
+   docker compose run --rm review NAME
    ```
 
    Mail that was there before the start is not scored.
 
 5. Repeat the inventory. Without new mail every fingerprint must be the same.
-6. Send another message, wait until `scan` has gone up by one, and check in a mail client that it is still unread in the inbox.
-7. Score the inbox: `docker compose run --rm account account NAME INBOX`
+6. Send two messages and wait until both are recorded and scored. Check in a mail client that they are still unread in the inbox.
+7. Move one of them to the spam folder. After two minutes `in the spam folder` must have gone up by one. Move it back, and the number must go down again.
+8. Score the inbox: `docker compose run --rm account account NAME INBOX`
 
 ## Run 3 · Real account
 
-Only after run 2 went well, and only if the operator wants to. Use the same commands. Leave out `--show-names` if the output will be shared.
+Only after run 2 went well, and only if the operator wants to. Use the same commands. Leave out `--show-names` if the output will be shared. The observation takes 30 days.
+
+**What the operator does meanwhile:** always move spam to the spam folder on the server, never delete it directly. Spam that is deleted counts as wanted mail and spoils the result. Take wanted mail out of the spam folder.
+
+**What the service does:** it scores each new message once without and once with the address of the sending server, whether it was read already or not. It looks at the spam folder every two minutes at the latest.
+
+| Where a message is seen | Counts as |
+| --- | --- |
+| Inbox | Wanted |
+| First inbox, then spam folder | Spam that the provider missed |
+| Spam folder within 15 minutes after arrival, never in the inbox | Spam caught by the provider |
+| Spam folder, never in the inbox, found later than that | Origin unclear after an outage, not counted |
+| Back from the spam folder in the inbox | Wanted again |
+
+The state is stored at once. It does no harm if the provider empties the spam folder later. If Rspamd does not answer, messages are recorded and scored later. Any other failure is repeated four times.
+
+**Review.** It works at any time and changes nothing:
+
+```sh
+docker compose run --rm review NAME
+```
+
+Messages of the last three days do not count, because the operator may not have sorted them. These limits were set before the start. They apply to spam that the provider missed, scored **with** the sending server, with at most 1 false alarm in 500 wanted messages:
+
+| Detected spam | Consequence |
+| --- | --- |
+| At least 50% | Continue with M4 and M5, then move mail in production |
+| 20% to 50% | Repeat the learning trial with the new spam. Continue if both together reach 50%, otherwise recommend to end the project. |
+| Below 20% | Recommend to end the project |
+
+It takes at least 30 missed spam messages and 500 wanted ones. Otherwise the observation goes on up to 60 days.
+
+## OpenMediaVault
+
+The Compose plugin can manage the pilot like any other project. `APPDATA` stands for the full path of the shared folder for Compose files, `REPO` for the clone of this repository.
+
+1. Create the folders on the server:
+
+   ```sh
+   install -d -g users -m 770 APPDATA/rspamd-imap-gateway
+   install -d -m 700 APPDATA/rspamd-imap-gateway/config
+   install -d -o 99 -g 0 -m 700 APPDATA/rspamd-imap-gateway/state
+   ```
+
+   The accounts file goes to `config/accounts.yml`, with the owner and mode from run 2.
+2. Add a file named `rspamd-imap-gateway` in the plugin:
+
+   ```yaml
+   include:
+     - REPO/compose.yml
+   ```
+
+3. Its environment holds the settings from [.env.example](../.env.example). There must be no `.env` in `REPO`, so that each setting has one place:
+
+   ```sh
+   COMPOSE_PROFILES=observe
+   ACCOUNTS_FILE=APPDATA/rspamd-imap-gateway/config/accounts.yml
+   STATE_PATH=APPDATA/rspamd-imap-gateway/state
+   ```
+
+Use `omv-compose-run rspamd-imap-gateway` instead of `docker compose` for the commands in this document, for example `omv-compose-run rspamd-imap-gateway run --rm review NAME`. Redis and Rspamd keep only caches during observation, in Docker volumes.
 
 ## Learning trial
 
@@ -148,9 +212,11 @@ With a single `spam` folder the share of all spam counts.
 
 - **Small sample.** With 100 spam messages the detection rate is accurate to about 10 percentage points. No false alarm in 500 messages means a true rate below 0.6% with 95% confidence.
 - **Time.** Blocklists know today's spam. Links in old messages may be listed by now or no longer. Fresh mail can score differently.
-- **No training and no client address.** Bayes needs 200 learned messages per class. SPF and blocklists for the sender's server do not run, see [M2](02-TRUSTWORTHY-SCORES.md#checks-without-smtp-context). The pilot shows a lower bound.
-- **Transferred data.** The [external lookups](02-TRUSTWORTHY-SCORES.md#external-lookups) also apply to exported mail. They reveal hashes, domains and IP addresses to others.
-- **Stored data.** `gateway` keeps sender, subject and score of observed mail in the volume `state`. Its log names the message ID of failed scans and also the subject of suspicious mail, so do not share it unchecked. `evaluate` and `account` store nothing.
+- **No training.** Bayes needs 200 learned messages per class. Training depends on the text only and can be measured afterwards with the learning trial.
+- **Sending server.** Without `provider_domains` SPF and blocklists for it do not run, see [M2](02-TRUSTWORTHY-SCORES.md#checks-without-smtp-context). Only the line with which the provider took the message from outside is used, because the sender can forge all lines below. If it is not clear, the message has the same score in both variants.
+- **Few spam messages.** With 30 to 40 the rate of the observation is accurate to about 17 percentage points.
+- **Transferred data.** The [external lookups](02-TRUSTWORTHY-SCORES.md#external-lookups) also apply to exported mail. They reveal hashes, domains and IP addresses to others. With `provider_domains` this includes the address of the sending server.
+- **Stored data.** `gateway` keeps one row per message for 180 days: times, scores, symbol names, whether the envelope sender was empty, where the message was, and a digest of its header as key. It stores and logs no subject, address, host or Message-ID. Its log contains the login of the account. `evaluate`, `account` and `review` store nothing.
 
 ## Stop and remove
 
@@ -192,6 +258,19 @@ The provider had marked 8 of the 85 spam messages and none of the wanted ones wi
 - The control stayed within its margin, but detected 3 messages more than no training. So a part of the gain is not knowledge about spam.
 - More spam to learn from made no visible difference between the two methods. They differ in more than that, so this is only a hint.
 - Together, the provider's mark and the trained filter cover 15 of 43 and 31 of 85 spam messages, about 35%.
+
+**With the sending server.** The same 1,000 wanted and 85 spam messages, still without training. 965 and 85 of them name their sender clearly.
+
+| Threshold | False alarms, without | With | Detected spam, without | With |
+| --- | --- | --- | --- | --- |
+| 6 | 21 | 21 | 16 (18.8%) | 30 (35.3%) |
+| 8 | 8 | 7 | 13 (15.3%) | 19 (22.4%) |
+| 9 | 0 | 0 | 10 (11.8%) | 14 (16.5%) |
+
+- The address detects more spam and causes no additional false alarm. Within the limit it is still below 20%.
+- Blocklists were asked long after the mail arrived. What they say on arrival is what run 3 measures.
+- The report names `DNSWL_BLOCKED` for some wanted mail. A test query right afterwards was answered normally, so the resolver is not locked out. DNSWL is a list of good servers. Without its answer a score is at most too high.
+- Two traits of the delivery differ widely. The envelope sender is empty in 41.2% of the spam and 0.2% of the wanted mail. The last transfer was not encrypted in 54.1% and 0.3%. Rspamd gives both almost no points. This was found in the data afterwards, so it is an idea to check with the mail of run 3, which records both, and not a result.
 
 Run 2 has not taken place.
 

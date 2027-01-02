@@ -35,7 +35,7 @@ services:
       CONFIG_PATH: /run/secrets/accounts
       OBSERVE_ONLY: "1"
     secrets: [accounts]
-    volumes: [state:/state]
+    volumes: ["${STATE_PATH:-state}:/state"]
     networks: [imap, scan]
 
   # Evaluates or inspects an account once: run --rm account inspect NAME
@@ -56,7 +56,7 @@ services:
     restart: "no"
     entrypoint: [python, /app/evaluate.py, review]
     depends_on: {}
-    volumes: [state:/state]
+    volumes: ["${STATE_PATH:-state}:/state"]
     network_mode: none
 
   # Evaluates exported mail once: run --rm evaluate FOLDER [FOLDER ...]

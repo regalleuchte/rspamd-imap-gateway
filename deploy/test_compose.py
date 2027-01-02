@@ -96,6 +96,17 @@ def test_images_are_pinned_and_no_port_is_published(pilot):
     assert not [p for s in running for p in s["Publishers"] or () if p["PublishedPort"]]
 
 
+@pytest.mark.parametrize(("path", "kind"), [(None, "volume"), ("/srv/state", "bind")])
+def test_database_can_live_in_a_folder(pilot, monkeypatch, path, kind):
+    """Gateway and review must use the same place."""
+    if path:
+        monkeypatch.setitem(pilot.env, "STATE_PATH", path)
+    services = json.loads(pilot.ok("config", "--format", "json"))["services"]
+    for name in ("gateway", "review"):
+        mount, = services[name]["volumes"]
+        assert (mount["type"], mount["source"], mount["target"]) == (kind, path or "state", "/state")
+
+
 # ----- isolation ------------------------------------------------------------
 
 REACH = """
